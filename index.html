@@ -552,10 +552,10 @@ function renderPanel(){
     P.innerHTML = h;
   } else {
     let h = "";
-    if (!S.sample) h += `<p class="hint">Preguntarle a Claude desde aquí funciona al abrir la página en claude.ai.</p>`;
+    if (!S.sample) h += `<p class="hint">Aquí tu pregunta se abre en la app de Claude, con la lección como contexto. Necesitas Internet.</p>`;
     if (S.askQuote) h += `<div class="card"><div class="meta">Frase seleccionada</div><div class="q">«${esc(S.askQuote)}»</div><div class="row"><button class="btn ghost" type="button" data-act="dropQuote">Quitar frase</button></div></div>`;
     h += `<label class="f">Tu pregunta<textarea id="askText" placeholder="${S.askQuote ? "Escribe tu pregunta sobre esta frase, o toca Preguntar para que te la explique" : "Ej.: ¿Qué significa «a la ley y al testimonio» en Isaías 8:20?"}">${esc(S.askDraft||"")}</textarea></label>
-      <div class="row"><button class="btn pri" type="button" data-act="ask" ${S.asking||!S.sample?"disabled":""}>${S.asking?"Pensando…":"Preguntar"}</button><button class="btn ghost" type="button" data-act="askComment" ${S.asking||!S.sample?"disabled":""}>Comentario para la clase</button></div>
+      <div class="row"><button class="btn pri" type="button" data-act="ask" ${S.asking?"disabled":""}>${S.asking?"Pensando…":S.sample?"Preguntar":"Preguntar en Claude ↗"}</button><button class="btn ghost" type="button" data-act="askComment" ${S.asking?"disabled":""}>Comentario para la clase</button></div>
       <p class="hint">Claude responde con la lección de hoy como contexto, usando la Biblia como fuente principal y separando lo que dice la lección, la Biblia y Elena G. de White.</p>`;
     if (S.answer){
       h += `<div class="status">Pregunta: ${esc(S.lastQ||"")}</div><div class="answer" id="answer">${esc(S.answer)}</div>`;
@@ -1141,8 +1141,24 @@ async function follow(kind){
   }catch(err){ S.answer = prev; toast("No se pudo cambiar la respuesta. Inténtalo de nuevo."); }
   S.asking = false; if (S.tab==="claude") renderPanel();
 }
+function askInClaude(q, quote){
+  const d = currentDay(); let ctx = blocksOf(d).filter(b => b.t !== "egw").map(b => b.x).join("\n\n"); if (ctx.length > 2500) ctx = ctx.slice(0, 2500) + "…";
+  const notes = S.marcas.filter(m=>m.dia===S.dia && m.n).map(m=>`- «${m.q}»: ${m.n}`).join("\n");
+  const prompt = `Ayúdame con mi estudio de Escuela Sabática. Responde en español sencillo, con ejemplos de la vida diaria, breve. Usa la Biblia como fuente principal y la teología adventista; etiqueta cada idea con [Biblia], [Creencia N], [Lección] o [EGW] y no inventes citas.
+
+${isLib(S.lec) ? libKind(S.lec).toUpperCase() + ": " + S.lec.titulo : "LECCIÓN " + (S.lec.numero||"") + ": " + S.lec.titulo}
+${d.fecha} — ${d.titulo}
+TEXTO:
+${ctx}
+${notes ? "\nMIS NOTAS:\n" + notes : ""}
+${quote ? "\nFRASE: «" + quote + "»" : ""}
+PREGUNTA: ${q}`;
+  const a = document.createElement("a"); a.href = "https://claude.ai/new?q=" + encodeURIComponent(prompt); a.target = "_blank"; a.rel = "noopener"; document.body.appendChild(a); a.click(); a.remove();
+  S.askDraft = ""; S.askQuote = ""; renderPanel();
+}
 async function ask(){
-  if (!S.sample || S.asking) return;
+  if (S.asking) return;
+  if (!S.sample){ const quote = S.askQuote || ""; let q = (S.askDraft||"").trim(); if (!q && quote) q = "¿Qué significa esta frase y cómo la puedo explicar?"; if (!q){ toast("Escribe tu pregunta."); return; } if (!navigator.onLine){ toast("Para preguntar a Claude necesitas Internet. Guarda tu pregunta en Mis notas."); return; } askInClaude(q, quote); return; }
   const quote = S.askQuote || "";
   let q = (S.askDraft||"").trim();
   if (!q && quote) q = "¿Qué significa esta frase y cómo la puedo explicar?";
@@ -1389,7 +1405,7 @@ css.textContent = `.offwel{position:fixed;inset:0;z-index:200;background:var(--b
 .offwel h1{font-family:var(--read,serif);font-size:26px;margin:0 0 10px}
 .offwel ol{padding-left:20px}.offwel li{margin:6px 0}
 .offbtn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:48px;padding:0 18px;border-radius:12px;background:var(--accent,#23508E);color:#fff;font-weight:700;font-size:16px;cursor:pointer;border:0}
-#dOffPack,#dCambios,[data-open="claude"]{display:none!important}
+#dOffPack,#dCambios{display:none!important}
 .offinfo{font-size:13px;color:var(--muted,#666);padding:6px 16px 10px}`;
 document.head.appendChild(css);
 const fileIn = el(`<input type="file" id="pkgIn" accept=".json,application/json" hidden>`); document.body.appendChild(fileIn);
