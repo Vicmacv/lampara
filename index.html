@@ -110,6 +110,7 @@ function convDay(html){
   }
   return {bloques, egw};
 }
+const niceTitle = t => String(t||"").replace(/(?!^)\b(De|Del|La|Las|Los|El|Y|E|En|A|Al|Con|Para|Por|Que|O|Un|Una|Su|Sus)\b/g, m => m.toLowerCase());
 let syncing = false;
 async function getJSON(u){ const r = await fetch(u, {cache:"no-cache"}); if (!r.ok) throw new Error("http " + r.status); return r.json(); }
 async function syncLecciones(onProg, force){
@@ -134,7 +135,7 @@ async function syncLecciones(onProg, force){
         for (let i = 0; i < li.days.length; i++){
           const D = li.days[i]; const rd = await getJSON(API + q.id + "/lessons/" + L.id + "/days/" + D.id + "/read/index.json");
           const dt = dmy(D.date); const c = convDay(rd.content || "");
-          dias.push({fecha: DIAS_ES[dt.getDay()] + " " + dt.getDate() + " de " + MESES_ES[dt.getMonth()], titulo: i === 0 ? L.title : (rd.title || D.title), bloques: c.bloques, egw: c.egw});
+          dias.push({fecha: DIAS_ES[dt.getDay()] + " " + dt.getDate() + " de " + MESES_ES[dt.getMonth()], titulo: i === 0 ? L.title : niceTitle(rd.title || D.title), bloques: c.bloques, egw: c.egw});
         }
         importing = true; try{ await put("lecciones/" + id, {numero: String(+L.id), titulo: L.title, orden: +L.id, trimestre: q.title, fuente: "sabbath-school.adventech.io", desde, hasta, dias}, "set"); } finally { importing = false; }
       }
