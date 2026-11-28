@@ -1,0 +1,1435 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style><link rel="manifest" href="manifest.json"><meta name="theme-color" content="#23508E"><link rel="icon" href="icon-192.png"><link rel="apple-touch-icon" href="icon-192.png"><title>Lámpara</title><script>/* Lámpara sin Internet: almacenamiento local que imita al de Lámpara en claude.ai */
+(() => {
+"use strict";
+const DBN = "lampara-local", BLOBS = "lampara-blobs";
+let idb = null;
+function openIdb(){ return new Promise((res, rej) => { const r = indexedDB.open(DBN, 1); r.onupgradeneeded = () => { const d = r.result; d.createObjectStore("docs"); d.createObjectStore("cambios", {autoIncrement:true}); d.createObjectStore("meta"); }; r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
+function tx(store, mode, fn){ return new Promise((res, rej) => { const t = idb.transaction(store, mode); const st = t.objectStore(store); const out = fn(st); t.oncomplete = () => res(out && out.result !== undefined ? out.result : out); t.onerror = () => rej(t.error); }); }
+function all(store){ return new Promise((res, rej) => { const t = idb.transaction(store, "readonly"); const st = t.objectStore(store); const keys = st.getAllKeys(), vals = st.getAll(); t.oncomplete = () => res(keys.result.map((k,i) => [k, vals.result[i]])); t.onerror = () => rej(t.error); }); }
+const DOCS = new Map(); const LIS = new Set();
+let ready = null;
+function init(){ if (!ready) ready = (async () => { idb = await openIdb(); for (const [k,v] of await all("docs")) DOCS.set(k, v); })(); return ready; }
+const segs = p => p.split("/").filter(Boolean);
+const clone = o => o == null ? o : JSON.parse(JSON.stringify(o));
+function docSnap(path){ const d = DOCS.get(path); return {id:segs(path).pop(), exists:d !== undefined, data:() => clone(d), metadata:{fromCache:false}}; }
+function colSnap(path){ const n = segs(path).length + 1; const docs = []; for (const [k,v] of DOCS) if (k.startsWith(path + "/") && segs(k).length === n) docs.push({id:segs(k).pop(), data:() => clone(v)}); return {docs, size:docs.length, empty:!docs.length, metadata:{fromCache:false}}; }
+function notify(path){ for (const l of LIS){ if (l.doc ? l.path === path : (path.startsWith(l.path + "/") && segs(path).length === segs(l.path).length + 1)) setTimeout(() => { try{ l.cb(l.doc ? docSnap(l.path) : colSnap(l.path)); }catch(_){} }, 0); } }
+let importing = false;
+async function put(path, val, op){
+  if (val === undefined){ DOCS.delete(path); await tx("docs", "readwrite", s => s.delete(path)); }
+  else { DOCS.set(path, val); await tx("docs", "readwrite", s => s.put(val, path)); }
+  if (!importing) await tx("cambios", "readwrite", s => s.add({op, path, data: op === "del" ? null : val, t: Date.now()}));
+  notify(path);
+}
+function rid(){ return Array.from(crypto.getRandomValues(new Uint8Array(12)), b => "abcdefghijklmnopqrstuvwxyz0123456789"[b % 36]).join(""); }
+function docRef(path){ return {
+  id: segs(path).pop(), path,
+  get: async () => docSnap(path),
+  set: async data => put(path, clone(data), "set"),
+  update: async data => { const cur = DOCS.get(path); if (cur === undefined) throw {code:"not_found"}; const nx = {...cur}; for (const [k,v] of Object.entries(data)) { if (v && v.__delete__) delete nx[k]; else nx[k] = clone(v); } return put(path, nx, "update"); },
+  delete: async () => put(path, undefined, "del"),
+  onSnapshot: (cb, err) => { const l = {path, doc:true, cb}; LIS.add(l); setTimeout(() => cb(docSnap(path)), 0); return () => LIS.delete(l); }
+}; }
+function colRef(path){ return {
+  path, doc: id => docRef(path + "/" + (id || rid())),
+  get: async () => colSnap(path),
+  add: async data => { const r = docRef(path + "/" + rid()); await r.set(data); return r; },
+  onSnapshot: (cb, err) => { const l = {path, doc:false, cb}; LIS.add(l); setTimeout(() => cb(colSnap(path)), 0); return () => LIS.delete(l); }
+}; }
+const db = { doc: docRef, collection: colRef };
+async function meta(k, v){ if (v === undefined) return new Promise((res) => { const t = idb.transaction("meta","readonly"); const g = t.objectStore("meta").get(k); t.oncomplete = () => res(g.result); }); return tx("meta","readwrite", s => s.put(v, k)); }
+async function blobPut(id, blob, tipo){ const c = await caches.open(BLOBS); await c.put(new Request(location.origin + "/_blob/" + id), new Response(blob, {headers:{"Content-Type": tipo || blob.type || "application/octet-stream"}})); }
+async function blobGet(id){ const c = await caches.open(BLOBS); const r = await c.match(location.origin + "/_blob/" + id); return r ? r.blob() : null; }
+const assets = {
+  upload: async (blob) => { const id = rid() + rid(); const tipo = blob.type || "application/octet-stream"; await blobPut(id, blob, tipo); if (!importing) await tx("cambios","readwrite", s => s.add({op:"asset", id, tipo, t:Date.now()})); return {id, url:"/_blob/" + id, sizeBytes: blob.size, contentType: tipo}; },
+  delete: async (id) => { const c = await caches.open(BLOBS); await c.delete(location.origin + "/_blob/" + id); },
+  list: async () => ({assets:[], usage:{}})
+};
+let UID = "local";
+const user = { id: async () => UID, me: async () => ({id:UID, name:""}), isOwner: async () => true, canEdit: async () => true, can: async () => true, profiles: async () => ({}) };
+window.claude = { use: async (name) => { await init(); if (name === "db") return db; if (name === "assets") return assets; if (name === "user"){ UID = (await meta("uid")) || "local"; return user; } return null; } };
+
+/* ---------- Paquete: cargar lo que viene de Lámpara y devolver los cambios ---------- */
+const b64ToBlob = (b64, tipo) => { const bin = atob(b64); const u = new Uint8Array(bin.length); for (let i=0;i<bin.length;i++) u[i] = bin.charCodeAt(i); return new Blob([u], {type:tipo}); };
+const blobToB64 = blob => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || ""); r.onerror = () => rej(r.error); r.readAsDataURL(blob); });
+async function cargarPaquete(file, onProg){
+  await init();
+  const p = JSON.parse(await file.text());
+  if (!p || p.app !== "lampara" || !p.docs) throw new Error("Ese archivo no es un paquete de Lámpara.");
+  const pend = await all("cambios");
+  if (pend.length && !confirm("Tienes " + pend.length + " cambios hechos aquí que todavía no mandas a Lámpara. Si cargas el paquete nuevo se reemplazan. ¿Continuar?")) return false;
+  importing = true;
+  try{
+    const ids = Object.keys(p.assets || {}); let n = 0;
+    for (const id of ids){ const a = p.assets[id]; await blobPut(id, b64ToBlob(a.b64, a.tipo), a.tipo); n++; if (onProg) onProg("Guardando archivos " + n + " de " + ids.length + "…"); }
+    await tx("docs", "readwrite", s => s.clear()); DOCS.clear();
+    const keys = Object.keys(p.docs);
+    await tx("docs", "readwrite", s => { for (const k of keys) s.put(p.docs[k], k); });
+    for (const k of keys) DOCS.set(k, p.docs[k]);
+    await tx("cambios", "readwrite", s => s.clear());
+    await meta("uid", p.uid || "local"); await meta("libros", p.libros || {}); await meta("paquete", {creado:p.creado, cargado:Date.now(), docs:keys.length, archivos:ids.length});
+  } finally { importing = false; }
+  try{ localStorage.removeItem("cs_cache"); localStorage.removeItem("cs_cola"); }catch(_){}
+  return true;
+}
+async function exportarCambios(){
+  await init();
+  const cambios = (await all("cambios")).map(([k,v]) => v);
+  if (!cambios.length) return null;
+  const assetsOut = {};
+  for (const c of cambios) if (c.op === "asset"){ const b = await blobGet(c.id); if (b) assetsOut[c.id] = {tipo:c.tipo, b64: await blobToB64(b)}; }
+  const uid = (await meta("uid")) || "local";
+  return {app:"lampara-cambios", v:1, uid, creado:Date.now(), cambios:cambios.filter(c => c.op !== "asset"), assets:assetsOut};
+}
+async function limpiarCambios(){ await init(); await tx("cambios", "readwrite", s => s.clear()); }
+window.LamparaLocal = { libro: async (u) => { await init(); const L = (await meta("libros")) || {}; return L[u] || null; }, cargarPaquete, exportarCambios, limpiarCambios, info: async () => { await init(); return {paquete: await meta("paquete"), pendientes: (await all("cambios")).length}; } };
+})();
+</script></head><body>
+<title>Lámpara</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;0,7..72,700;1,7..72,400&family=Source+Sans+3:wght@400;500;600;700&display=swap">
+<style>
+/* Layout: solo celular — una columna de lectura, panel de estudio como hoja inferior y barra fija abajo */
+:root{
+  --bg:#F3F5F8; --surface:#FFFFFF; --ink:#1B2232; --muted:#5A6476; --line:#DCE1E9;
+  --accent:#23508E; --accent-ink:#FFFFFF; --soft:#E7EEF8; --danger:#A3283A;
+  --hl-amarillo:rgba(245,196,0,.40); --hl-verde:rgba(52,199,89,.32); --hl-azul:rgba(64,140,255,.30); --hl-rosa:rgba(236,72,153,.28);
+  --dot-amarillo:#E2B400; --dot-verde:#2FA556; --dot-azul:#3B7FE0; --dot-rosa:#D94A93;
+  --read:"Literata",Georgia,"Times New Roman",serif;
+  --ui:"Source Sans 3","Segoe UI",system-ui,sans-serif;
+  --shadow:0 10px 30px rgba(20,32,60,.14);
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#11151C; --surface:#181E28; --ink:#E5E9F0; --muted:#9AA4B5; --line:#2A3342;
+  --accent:#8FB4EA; --accent-ink:#0E1420; --soft:#1F2938; --danger:#F08A98;
+  --hl-amarillo:rgba(245,196,0,.30); --hl-verde:rgba(52,199,89,.28); --hl-azul:rgba(64,140,255,.32); --hl-rosa:rgba(236,72,153,.30);
+  --shadow:0 10px 30px rgba(0,0,0,.5); color-scheme:dark}}
+:root[data-theme="sepia"]{
+  --bg:#F4ECDD; --surface:#FBF5EA; --ink:#3A2E22; --muted:#7A6A57; --line:#E2D5C0;
+  --accent:#8A4B1F; --accent-ink:#FFF8EE; --soft:#EFE3CF; --danger:#A3283A;
+  --hl-amarillo:rgba(230,180,0,.38); --hl-verde:rgba(70,160,80,.30); --hl-azul:rgba(60,120,210,.26); --hl-rosa:rgba(210,70,130,.26);
+  --shadow:0 10px 30px rgba(80,50,20,.16); color-scheme:light}
+:root[data-theme="dark"]{
+  --bg:#11151C; --surface:#181E28; --ink:#E5E9F0; --muted:#9AA4B5; --line:#2A3342;
+  --accent:#8FB4EA; --accent-ink:#0E1420; --soft:#1F2938; --danger:#F08A98;
+  --hl-amarillo:rgba(245,196,0,.30); --hl-verde:rgba(52,199,89,.28); --hl-azul:rgba(64,140,255,.32); --hl-rosa:rgba(236,72,153,.30);
+  --shadow:0 10px 30px rgba(0,0,0,.5); color-scheme:dark}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font-family:var(--ui);font-size:15px;line-height:1.45}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.wrap{padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+
+body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);z-index:30;background:var(--surface)}
+header.top{position:sticky;top:env(safe-area-inset-top,0px);z-index:20;background:var(--surface);border-bottom:1px solid var(--line)}
+.topin{max-width:640px;margin:0 auto;display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding-block:10px}
+.brand{font-family:var(--read);font-weight:700;font-size:18px;letter-spacing:.01em;margin-right:auto;display:flex;align-items:center;gap:8px}
+.brand svg{flex:none}
+.lecsel{min-width:0;max-width:100%;flex:1 1 260px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+.btn{border:1px solid var(--line);background:var(--surface);border-radius:8px;padding:7px 12px;font-weight:600;font-size:14px}
+.btn:hover{border-color:var(--accent)}
+.btn.pri{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.btn.ghost{border-color:transparent;background:transparent;color:var(--muted)}
+.btn.dangerbtn{color:var(--danger)}
+.days{max-width:640px;margin:0 auto;display:flex;gap:4px;overflow-x:auto;padding-bottom:8px;scrollbar-width:none}
+.days::-webkit-scrollbar{display:none}
+.day{flex:none;border:1px solid transparent;background:transparent;border-radius:999px;padding:5px 12px;font-weight:600;font-size:14px;color:var(--muted)}
+.day[aria-selected="true"]{background:var(--soft);color:var(--accent);border-color:var(--line)}
+.day small{font-weight:500;opacity:.8;margin-left:4px}
+
+main{max-width:640px;margin:0 auto;padding-block:18px 120px}
+.hdr{max-width:640px;margin:0 auto;display:flex;align-items:center;gap:6px;padding-block:8px}
+.iconbtn{width:44px;height:44px;flex:none;border:0;background:transparent;border-radius:10px;display:grid;place-items:center;color:var(--ink)}
+.iconbtn:hover{background:var(--soft)}
+.hdrtitle{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.2}
+.hdrtitle b{font-family:var(--read);font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hdrtitle small{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.scrim{position:fixed;inset:0;z-index:55;background:rgba(10,14,22,.45)}
+.drawer{position:fixed;top:0;bottom:0;left:0;z-index:56;width:min(84vw,330px);background:var(--surface);border-right:1px solid var(--line);transform:translateX(-105%);transition:transform .2s ease;display:flex;flex-direction:column;overflow:auto;padding:calc(14px + env(safe-area-inset-top,0px)) 10px calc(14px + env(safe-area-inset-bottom,0px)) max(10px,env(safe-area-inset-left,0px))}
+.drawer.open{transform:none}
+.drawer .dhead{display:flex;align-items:center;gap:10px;padding:6px 10px 14px;border-bottom:1px solid var(--line);margin-bottom:8px;font-family:var(--read);font-weight:700;font-size:18px}
+.ditem{display:flex;align-items:center;gap:16px;width:100%;border:0;background:transparent;text-align:left;padding:12px 10px;border-radius:10px;font-size:16px;font-weight:600;color:var(--ink)}
+.ditem svg{flex:none;color:var(--muted)}
+label.ditem{cursor:pointer}
+.ditem[aria-current="true"]{background:var(--soft);color:var(--accent)} .ditem[aria-current="true"] svg{color:var(--accent)}
+.dsep{height:1px;background:var(--line);margin:8px 4px}
+@media (prefers-reduced-motion:reduce){.drawer{transition:none}}
+.fileview{position:fixed;inset:0;z-index:80;background:var(--bg);display:flex;flex-direction:column}
+.pgwrap{position:relative;margin:0 auto 10px;background:#fff}
+.pghoja{font-family:var(--ui);font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);text-align:center;padding:10px 0 6px}
+.pglink{position:absolute;display:block;border-radius:3px}
+.pglink:active,.pglink:focus-visible{background:rgba(31,95,168,.18);outline:none}
+.fvbar{display:flex;align-items:center;gap:8px;background:var(--surface);border-bottom:1px solid var(--line);padding:calc(6px + env(safe-area-inset-top,0px)) max(10px,env(safe-area-inset-right,0px)) 6px max(10px,env(safe-area-inset-left,0px))}
+.fvbody{flex:1;overflow:auto;padding:10px 0 calc(16px + env(safe-area-inset-bottom,0px))}
+.rcard{display:flex;gap:12px;border:1px solid var(--line);border-radius:12px;padding:10px;background:var(--surface)}
+.rcov{width:92px;height:124px;flex:none;border:1px solid var(--line);border-radius:4px;background:#fff;padding:0;overflow:hidden;display:flex;align-items:center;justify-content:center}
+.rcov img{width:100%;height:100%;object-fit:cover;object-position:top;display:block}
+.rcov.lcov{flex-direction:column;gap:2px;background:var(--soft);color:var(--accent);font-family:var(--read);text-align:center;padding:6px}
+.rcov.lcov span{font-size:10px;text-transform:uppercase;letter-spacing:.08em} .rcov.lcov b{font-size:30px;line-height:1} .rcov.lcov small{font-size:10px;line-height:1.2;color:var(--muted)}
+.thph{font-weight:700;color:#8a93a3;font-size:14px}
+.rbody{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
+.rtit{border:0;background:transparent;padding:0;text-align:left;font-size:17px;font-weight:600;line-height:1.25;color:var(--ink);overflow-wrap:anywhere}
+.ricons{display:flex;align-items:center;gap:4px;margin-top:auto}
+.pgrefs{display:flex;flex-wrap:wrap;gap:6px;align-items:center;max-width:900px;margin:-2px auto 18px;padding:8px max(12px,env(safe-area-inset-right,0px)) 8px max(12px,env(safe-area-inset-left,0px))}
+.versesheet{position:fixed;inset:0;z-index:90;background:rgba(10,14,22,.5);display:flex;align-items:flex-end;justify-content:center}
+.vsbox{background:var(--surface);width:100%;max-width:640px;max-height:75vh;overflow:auto;border-radius:16px 16px 0 0;padding:14px 16px calc(16px + env(safe-area-inset-bottom,0px));display:flex;flex-direction:column;gap:10px;box-shadow:var(--shadow)}
+.crd{border:1px solid var(--line);border-radius:12px;background:var(--surface);padding:10px 12px}
+.crd summary{display:flex;align-items:center;gap:10px;cursor:pointer;list-style:none;font-size:16px}
+.crd summary::-webkit-details-marker{display:none}
+.crn{width:30px;height:30px;flex:none;border-radius:50%;background:var(--soft);color:var(--accent);display:grid;place-items:center;font-weight:700;font-size:14px}
+.crt{font-family:var(--read);font-size:var(--fs,17.5px);line-height:var(--lh,1.7);margin:10px 0 6px}
+.crr{font-size:15px;line-height:1.7;margin:0 0 6px}
+.netbar{position:sticky;top:env(safe-area-inset-top,0px);z-index:25;background:var(--soft);color:var(--ink);font-size:13px;font-weight:600;text-align:center;padding:6px max(16px,env(safe-area-inset-right,0px)) 6px max(16px,env(safe-area-inset-left,0px));border-bottom:1px solid var(--line)}
+.vtitle{font-family:var(--read);font-size:24px;margin:0 0 12px}
+.lcard{display:flex;gap:12px;align-items:stretch;border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--surface)}
+.cover{width:62px;flex:none;border-radius:6px;background:var(--soft);display:flex;flex-direction:column;align-items:center;justify-content:center;font-family:var(--read);color:var(--accent);border:1px solid var(--line)}
+.cover b{font-size:26px;line-height:1} .cover span{font-size:10px;text-transform:uppercase;letter-spacing:.08em}
+.lbody{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
+.lbody h3{margin:0;font-family:var(--read);font-size:17px;line-height:1.25}
+.prog{height:6px;border-radius:99px;background:var(--soft);overflow:hidden} .prog i{display:block;height:100%;background:var(--accent)}
+.list{display:flex;flex-direction:column;gap:10px}
+.dayok{color:var(--dot-verde);font-weight:700;margin-left:2px}
+.dayend{display:flex;flex-wrap:wrap;gap:8px;margin:26px 0 8px;padding-top:14px;border-top:1px solid var(--line)}
+.star{font-size:22px;line-height:1;border:0;background:transparent;color:var(--muted);padding:4px 6px}
+.star[aria-pressed="true"]{color:var(--dot-amarillo)}
+.titlerow{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.flash{animation:flash 1.6s ease}
+@keyframes flash{0%,40%{background:var(--soft)}100%{background:transparent}}
+.setrow{display:flex;flex-direction:column;gap:6px;border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--surface)}
+.setrow h3{margin:0;font-size:15px}
+input[type=range]{width:100%;accent-color:var(--accent)}
+.seg{display:flex;flex-wrap:wrap;gap:6px}
+.sample{font-family:var(--read);font-size:var(--fs,17.5px);line-height:var(--lh,1.7)}
+.res{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--surface);text-align:left;width:100%;display:flex;flex-direction:column;gap:4px}
+.res em{font-style:normal;background:var(--hl-amarillo);border-radius:3px}
+
+article.reader{min-width:0}
+.eyebrow{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);font-weight:600}
+h1.daytitle{font-family:var(--read);font-weight:700;font-size:clamp(24px,4.4vw,32px);line-height:1.15;margin:4px 0 18px;text-wrap:balance}
+.blk{font-family:var(--read);font-size:var(--fs,17.5px);line-height:var(--lh,1.7);margin:0 0 16px;-webkit-user-select:text;user-select:text}
+.blk.q{font-family:var(--ui);font-size:16.5px;font-weight:600;line-height:1.5;background:var(--soft);border-radius:10px;padding:12px 14px}
+.blk.lee,.blk.mem{font-family:var(--ui);font-size:16px;line-height:1.55;border-left:3px solid var(--accent);padding:2px 0 2px 12px}
+.blk .lbl{display:block;font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--accent);font-weight:700;margin-bottom:2px}
+.blk.mem .txt{font-family:var(--read);font-style:italic;font-size:17px}
+.blk.nota{font-family:var(--ui);font-size:14px;color:var(--muted)}
+.blk.h{font-family:var(--ui);font-weight:700;font-size:17px;line-height:1.35;margin:26px 0 10px;color:var(--accent)}
+.egwhead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:34px 0 10px;padding-top:16px;border-top:1px solid var(--line)}
+.egwhead h2{font-family:var(--read);font-size:19px;margin:0}
+.blk.egw{font-size:16.5px;line-height:1.65;color:var(--ink);opacity:.92}
+mark.hl{color:inherit;border-radius:3px;padding:1px 0;cursor:pointer;box-decoration-break:clone;-webkit-box-decoration-break:clone}
+mark.hl.amarillo{background:var(--hl-amarillo)} mark.hl.verde{background:var(--hl-verde)} mark.hl.azul{background:var(--hl-azul)} mark.hl.rosa{background:var(--hl-rosa)}
+mark.hl.tiene-nota{border-bottom:2px dotted var(--ink)}
+.ref{color:var(--accent);text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:3px;cursor:pointer}
+
+aside.panel{position:fixed;left:0;right:0;bottom:0;max-width:640px;margin:0 auto;max-height:92vh;display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--line);border-radius:16px 16px 0 0;overflow:hidden;z-index:40;box-shadow:var(--shadow);transform:translateY(105%);transition:transform .22s ease;padding-bottom:env(safe-area-inset-bottom,0px)}
+aside.panel.open{transform:none}
+.ptabs{display:flex;border-bottom:1px solid var(--line)}
+.ptab{flex:1;border:0;background:transparent;padding:12px 2px;font-weight:600;font-size:14px;color:var(--muted);border-bottom:2px solid transparent}
+.ptab[aria-selected="true"]{color:var(--accent);border-bottom-color:var(--accent)}
+.pbody{overflow:auto;padding:14px;display:flex;flex-direction:column;gap:12px;min-height:0}
+.pbody > *{flex-shrink:0}
+.pclose{flex:0 0 44px}
+.dock{display:flex;position:fixed;left:0;right:0;bottom:0;z-index:35;gap:6px;justify-content:center;background:var(--surface);border-top:1px solid var(--line);padding:8px max(16px,env(safe-area-inset-right,0px)) calc(8px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px))}
+.dock .btn{flex:1;max-width:140px;font-size:13px;padding:10px 6px}
+@media (prefers-reduced-motion:reduce){aside.panel{transition:none}}
+
+.card{border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;background:var(--surface)}
+.card .q{font-family:var(--read);font-size:15px;line-height:1.5}
+.card .meta{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.dot{width:10px;height:10px;border-radius:50%;flex:none;display:inline-block}
+.dot.amarillo{background:var(--dot-amarillo)} .dot.verde{background:var(--dot-verde)} .dot.azul{background:var(--dot-azul)} .dot.rosa{background:var(--dot-rosa)}
+textarea,input[type=text],input[type=number],input[type=url]{width:100%;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--bg);resize:vertical}
+textarea{min-height:84px;line-height:1.5}
+#markNote{min-height:48vh;font-size:16px}
+#dayNote{min-height:32vh;font-size:16px}
+#askText{min-height:40vh;font-size:16px}
+#rText{min-height:30vh;font-size:16px}
+.answer{font-size:17px!important;line-height:1.7!important;height:auto;overflow:visible;margin-bottom:6px}
+label.f{display:flex;flex-direction:column;gap:4px;font-size:13px;font-weight:600;color:var(--muted)}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.hint{font-size:13px;color:var(--muted)}
+.sec{font-size:12px;text-transform:uppercase;letter-spacing:.08em;font-weight:700;color:var(--muted);margin:6px 0 -4px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{border:1px solid var(--line);background:var(--bg);border-radius:999px;padding:4px 10px;font-size:13px;font-weight:600}
+.chip[aria-pressed="true"]{border-color:var(--accent);color:var(--accent)}
+.verses{font-family:var(--read);font-size:16.5px;line-height:1.65}
+.verses p{margin:0 0 6px}
+.verses sup{color:var(--accent);font-family:var(--ui);font-weight:700;font-size:11px;margin-right:2px}
+.answer{font-family:var(--read);font-size:15.5px;line-height:1.6;white-space:pre-wrap;border-left:3px solid var(--accent);padding-left:10px}
+.status{font-size:12px;color:var(--muted)}
+a.lnk{color:var(--accent);font-weight:600}
+
+.selbar{position:fixed;z-index:50;display:flex;gap:6px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:6px 8px}
+.selbar .sw{width:34px;height:34px;border-radius:50%;border:2px solid var(--surface);outline:1px solid var(--line)}
+.selbar .sw.amarillo{background:var(--dot-amarillo)} .selbar .sw.verde{background:var(--dot-verde)} .selbar .sw.azul{background:var(--dot-azul)} .selbar .sw.rosa{background:var(--dot-rosa)}
+.selbar .btn{padding:6px 9px;font-size:13px}
+.selbar{left:max(12px,env(safe-area-inset-left,0px));right:max(12px,env(safe-area-inset-right,0px));bottom:calc(64px + env(safe-area-inset-bottom,0px));justify-content:center;flex-wrap:wrap;max-width:616px;margin:0 auto}
+
+.modal{position:fixed;inset:0;z-index:60;background:rgba(10,14,22,.5);display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:calc(24px + env(safe-area-inset-top,0px)) max(16px,env(safe-area-inset-right,0px)) 24px max(16px,env(safe-area-inset-left,0px))}
+.modal .box{background:var(--surface);border-radius:14px;max-width:640px;width:100%;padding:18px;display:flex;flex-direction:column;gap:12px;box-shadow:var(--shadow)}
+.modal h2{font-family:var(--read);margin:0;font-size:21px}
+.empty{border:1px dashed var(--line);border-radius:12px;padding:22px;display:flex;flex-direction:column;gap:10px;max-width:40rem}
+.empty h2{font-family:var(--read);margin:0}
+.toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(76px + env(safe-area-inset-bottom,0px));z-index:70;background:var(--ink);color:var(--bg);border-radius:8px;padding:8px 14px;font-weight:600;font-size:14px}
+.preview{max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:13px}
+.preview li{margin-bottom:4px}
+</style>
+
+<div class="netbar" id="netbar" hidden></div>
+<header class="top wrap">
+  <div class="hdr">
+    <button class="iconbtn" id="btnMenu" type="button" aria-label="Abrir menú"><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+    <div class="hdrtitle"><b id="hdrTitle">Lámpara</b><small id="hdrSub"></small></div>
+    <button class="iconbtn" data-view="buscar" type="button" aria-label="Buscar"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15.5 15.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+  </div>
+  <nav class="days" id="days" role="tablist" aria-label="Días de la semana"></nav>
+</header>
+
+<main class="wrap">
+  <section id="view" hidden></section>
+  <article class="reader" id="reader">
+    <div class="empty" id="loading"><h2>Abriendo tu cuaderno…</h2><p class="hint">Aquí aparecerá tu lección de Escuela Sabática, con tus subrayados y notas.</p></div>
+  </article>
+  <aside class="panel" id="panel" aria-label="Panel de estudio">
+    <div class="ptabs" role="tablist">
+      <button class="ptab" data-tab="notas" aria-selected="true" type="button">Mis notas</button>
+      <button class="ptab" data-tab="biblia" aria-selected="false" type="button">Biblia</button>
+      <button class="ptab" data-tab="recursos" aria-selected="false" type="button">Recursos</button>
+      <button class="ptab" data-tab="claude" aria-selected="false" type="button">Preguntar</button>
+      <button class="ptab pclose" id="pclose" type="button" aria-label="Cerrar panel">✕</button>
+    </div>
+    <div class="pbody" id="pbody"></div>
+  </aside>
+</main>
+
+<div class="dock" id="dock">
+  <button class="btn" data-open="notas" type="button">Mis notas</button>
+  <button class="btn" data-open="biblia" type="button">Biblia</button>
+  <button class="btn" data-open="recursos" type="button">Recursos</button>
+  <button class="btn" data-open="claude" type="button">Preguntar</button>
+</div>
+
+<div class="selbar" id="selbar" hidden>
+  <button class="sw amarillo" data-color="amarillo" type="button" aria-label="Subrayar en amarillo: Importante" title="Importante"></button>
+  <button class="sw verde" data-color="verde" type="button" aria-label="Subrayar en verde: Promesa" title="Promesa"></button>
+  <button class="sw azul" data-color="azul" type="button" aria-label="Subrayar en azul: Doctrina" title="Doctrina"></button>
+  <button class="sw rosa" data-color="rosa" type="button" aria-label="Subrayar en rosa: Para compartir" title="Para compartir"></button>
+  <button class="btn" data-act="nota" type="button">Nota</button>
+  <button class="btn" data-act="dicc" type="button">Definir</button>
+  <button class="btn" data-act="claude" type="button">Preguntar</button>
+</div>
+
+<div class="fileview" id="fileview" hidden>
+  <div class="fvbar"><button class="iconbtn" id="fvClose" type="button" aria-label="Cerrar">✕</button><b id="fvTitle" style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></b><button class="iconbtn" id="fvShare" type="button" aria-label="Compartir"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.6 13.5l6.8 4M15.4 6.5l-6.8 4"/></svg></button><span class="row" id="fvTools"><button class="btn" type="button" data-zoom="-0.25" aria-label="Alejar">−</button><span class="status" id="fvZoomLbl">100%</span><button class="btn" type="button" data-zoom="0.25" aria-label="Acercar">+</button></span></div>
+  <div class="fvbody" id="fvBody"></div>
+</div>
+<div class="versesheet" id="versesheet" hidden>
+  <div class="vsbox" role="dialog" aria-labelledby="vsTitle">
+    <div class="row" style="justify-content:space-between"><b id="vsTitle" style="font-family:var(--read);font-size:19px"></b><button class="iconbtn" id="vsClose" type="button" aria-label="Cerrar">✕</button></div>
+    <div id="vsBody"></div>
+    <div class="row"><a class="lnk" id="vsLink" href="#" target="_blank" rel="noopener">Comparar en Reina-Valera 1960 ↗</a><button class="btn ghost" id="vsSave" type="button">Guardar en Recursos</button><button class="btn ghost" id="vsShare" type="button"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.6 13.5l6.8 4M15.4 6.5l-6.8 4"/></svg> Compartir</button></div>
+  </div>
+</div>
+<input type="file" id="fileInG" accept="application/pdf,image/*,text/plain" hidden><input type="file" id="cambiosIn" accept=".json,application/json" hidden>
+<div class="scrim" id="scrim" hidden></div>
+<nav class="drawer" id="drawer" aria-label="Menú">
+  <div class="dhead"><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4.5A1.5 1.5 0 0 1 5.5 3H11v17H5.5A1.5 1.5 0 0 1 4 18.5z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M13 3h5.5A1.5 1.5 0 0 1 20 4.5v14a1.5 1.5 0 0 1-1.5 1.5H13z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M15.5 3v8l1.75-1.4L19 11V3" fill="var(--accent)"/></svg><span>Lámpara<small style="display:block;font-family:var(--ui);font-weight:500;font-size:12px;color:var(--muted)">«Lámpara es a mis pies tu palabra» · Sal. 119:105</small></span></div>
+  <button class="ditem" data-view="ahora" type="button"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l3 3-3 3"/><path d="M4 11V9a4 4 0 0 1 4-4h12"/><path d="M7 22l-3-3 3-3"/><path d="M20 13v2a4 4 0 0 1-4 4H4"/></svg>Leyendo ahora</button>
+  <button class="ditem" data-view="lecciones" type="button"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4h7a3 3 0 0 1 3 3v13a2 2 0 0 0-2-2H2z"/><path d="M22 4h-7a3 3 0 0 0-3 3v13a2 2 0 0 1 2-2h8z"/></svg>Mis lecciones</button>
+  <button class="ditem" data-view="favoritos" type="button"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3 6.5 20.2l1-6.2L3 9.6l6.2-.9z"/></svg>Favoritos</button>
+  <button class="ditem" data-view="leidos" type="button"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 13l4 4L16 7"/><path d="M10 17l1 1L22 7"/></svg>Leídos</button>
+  <label class="ditem" for="fileInG" id="dUpload"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.4 11.1l-8.5 8.5a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8"/></svg>Subir archivo</label>
+  <button class="ditem" data-view="notas" type="button"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>Citas y notas</button>
+  <button class="ditem" data-view="buscar" type="button"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg>Buscar</button>
+  <button class="ditem" data-view="creencias" type="button"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M6 9h12"/></svg>28 Creencias</button>
+  <button class="ditem" data-view="diccionario" type="button"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M9 16l3-8 3 8M10 13.5h4"/></svg>Diccionario</button>
+  <button class="ditem" data-view="papelera" type="button"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>Papelera</button>
+  <div class="dsep"></div>
+  <button class="ditem" type="button" id="dOffPack"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg>Preparar Lámpara sin Internet</button>
+  <label class="ditem" for="cambiosIn" id="dCambios"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21V9M7 14l5-5 5 5"/><path d="M4 7V4h16v3"/></svg>Recibir cambios del celular</label>
+  <button class="ditem" data-view="ajustes" type="button"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Configuración</button>
+</nav>
+
+<div class="modal" id="modal" hidden><div class="box" id="modalbox"></div></div>
+
+<script>
+(() => {
+"use strict";
+const COLORS = {amarillo:"Importante", verde:"Promesa", azul:"Doctrina", rosa:"Para compartir"};
+const DIAS = ["Sábado","Domingo","Lunes","Martes","Miércoles","Jueves","Viernes"];
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const store = {get(k){try{return localStorage.getItem(k)}catch(e){return null}}, set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+
+/* ---------- Biblia: detección de referencias ---------- */
+const BOOKS = [
+ ["Génesis",["Génesis","Gén.","Gén","Gn."]],["Éxodo",["Éxodo","Éxo.","Éx.","Éx"]],["Levítico",["Levítico","Lev."]],["Números",["Números","Núm."]],["Deuteronomio",["Deuteronomio","Deut.","Dt."]],
+ ["Josué",["Josué","Jos."]],["Jueces",["Jueces","Jue."]],["Rut",["Rut"]],["1 Samuel",["1 Samuel","1 Sam."]],["2 Samuel",["2 Samuel","2 Sam."]],["1 Reyes",["1 Reyes","1 Rey."]],["2 Reyes",["2 Reyes","2 Rey."]],
+ ["1 Crónicas",["1 Crónicas","1 Crón."]],["2 Crónicas",["2 Crónicas","2 Crón."]],["Esdras",["Esdras","Esd."]],["Nehemías",["Nehemías","Neh."]],["Ester",["Ester","Est."]],["Job",["Job"]],["Salmos",["Salmos","Salmo","Sal."]],
+ ["Proverbios",["Proverbios","Prov."]],["Eclesiastés",["Eclesiastés","Ecl."]],["Cantares",["Cantares","Cant."]],["Isaías",["Isaías","Isa.","Is."]],["Jeremías",["Jeremías","Jer."]],["Lamentaciones",["Lamentaciones","Lam."]],
+ ["Ezequiel",["Ezequiel","Eze.","Ez."]],["Daniel",["Daniel","Dan."]],["Oseas",["Oseas","Ose."]],["Joel",["Joel"]],["Amós",["Amós"]],["Abdías",["Abdías","Abd."]],["Jonás",["Jonás","Jon."]],["Miqueas",["Miqueas","Miq."]],
+ ["Nahúm",["Nahúm","Nah."]],["Habacuc",["Habacuc","Hab."]],["Sofonías",["Sofonías","Sof."]],["Hageo",["Hageo","Hag."]],["Zacarías",["Zacarías","Zac."]],["Malaquías",["Malaquías","Mal."]],
+ ["Mateo",["Mateo","Mat."]],["Marcos",["Marcos","Mar."]],["Lucas",["Lucas","Luc."]],["Juan",["Juan"]],["Hechos",["Hechos","Hech."]],["Romanos",["Romanos","Rom."]],["1 Corintios",["1 Corintios","1 Cor."]],["2 Corintios",["2 Corintios","2 Cor."]],
+ ["Gálatas",["Gálatas","Gál."]],["Efesios",["Efesios","Efe.","Ef."]],["Filipenses",["Filipenses","Fil."]],["Colosenses",["Colosenses","Col."]],["1 Tesalonicenses",["1 Tesalonicenses","1 Tes."]],["2 Tesalonicenses",["2 Tesalonicenses","2 Tes."]],
+ ["1 Timoteo",["1 Timoteo","1 Tim."]],["2 Timoteo",["2 Timoteo","2 Tim."]],["Tito",["Tito"]],["Filemón",["Filemón","Filem."]],["Hebreos",["Hebreos","Heb."]],["Santiago",["Santiago","Sant."]],
+ ["1 Pedro",["1 Pedro","1 Ped."]],["2 Pedro",["2 Pedro","2 Ped."]],["1 Juan",["1 Juan"]],["2 Juan",["2 Juan"]],["3 Juan",["3 Juan"]],["Judas",["Judas"]],["Apocalipsis",["Apocalipsis","Apoc.","Ap."]]
+];
+const EXTRA = {"Génesis":["Gn"],"Éxodo":["Ex"],"Levítico":["Lv"],"Números":["Nm"],"Deuteronomio":["Dt"],"Proverbios":["Pr"],"Eclesiastés":["Ec","Ecle."],"Isaías":["Is"],"Ezequiel":["Ez"],"Daniel":["Dn"],"Mateo":["Mt"],"Marcos":["Mc","Mr","Mr."],"Lucas":["Lc"],"Juan":["Jn"],"Hechos":["Hch"],"Romanos":["Ro"],"1 Corintios":["1 Co","1 de Corintios"],"2 Corintios":["2 Co","2 de Corintios"],"Gálatas":["Gá","Ga"],"Filipenses":["Flp"],"Hebreos":["He"],"Santiago":["Stg"],"1 Pedro":["1 P"],"2 Pedro":["2 P"],"Apocalipsis":["Ap"]};
+const ALIAS = new Map(); const alts = [];
+const plain = x => x.normalize("NFD").replace(/\p{M}/gu,"");
+for (const [full, list] of BOOKS) for (const a0 of [...list, ...(EXTRA[full]||[])]) for (const a of new Set([a0, a0.replace(/\.$/,""), plain(a0), plain(a0).replace(/\.$/,"")])) { if (a.length < 2 || ALIAS.has(a)) continue; ALIAS.set(a, full); alts.push(a); }
+alts.sort((a,b) => b.length - a.length);
+const VERS = "\\d{1,3}(?:\\s*[-–]\\s*\\d{1,3})?(?:,\\s*\\d{1,3}(?:\\s*[-–]\\s*\\d{1,3})?)*";
+const RX_BOOK = new RegExp("(?<![\\p{L}\\d])(" + alts.map(a => a.replace(/\./g,"\\.").replace(/ /g,"\\s")).join("|") + ")\\s(\\d{1,3}):(" + VERS + ")", "gu");
+const RX_CONT = new RegExp("^;\\s*(\\d{1,3}):(" + VERS + ")(?![\\p{L}])", "u");
+function findRefs(text){
+  const out = []; RX_BOOK.lastIndex = 0; let m;
+  while ((m = RX_BOOK.exec(text))) {
+    const full = ALIAS.get(m[1].replace(/\s/g," ")) || m[1];
+    out.push({s:m.index, e:m.index + m[0].length, ref: full + " " + m[2] + ":" + m[3].replace(/\s/g,"")});
+    let pos = m.index + m[0].length, c;
+    while ((c = RX_CONT.exec(text.slice(pos)))) {
+      const st = pos + c[0].indexOf(c[1]);
+      out.push({s:st, e:pos + c[0].length, ref: full + " " + c[1] + ":" + c[2].replace(/\s/g,"")});
+      pos += c[0].length;
+    }
+    RX_BOOK.lastIndex = pos;
+  }
+  return out;
+}
+const BOOKIDX = new Map(BOOKS.map((b,i)=>[b[0],i]));
+let BIBLE = null, BIBLE_P = null;
+function loadBible(){ if (!BIBLE_P) BIBLE_P = fetch("rv1909.json").then(r => { if (!r.ok) throw new Error("http"); return r.json(); }).then(j => (BIBLE = j)).catch(e => { BIBLE_P = null; throw e; }); return BIBLE_P; }
+function versesOf(ref){
+  const m = ref.match(/^(.+?)\s(\d{1,3}):(.+)$/); if (!m || !BIBLE) return null;
+  const bi = BOOKIDX.get(m[1]); if (bi == null) return null;
+  const ch = BIBLE[bi] && BIBLE[bi][+m[2]-1]; if (!ch) return null;
+  const out = [];
+  for (const part of m[3].split(",")){
+    const [a,b] = part.split(/[-–]/).map(n => parseInt(n,10)); const end = b || a;
+    for (let v=a; v<=end && v<=ch.length; v++) if (ch[v-1]) out.push([v, ch[v-1]]);
+  }
+  return out;
+}
+const bgUrl = ref => "https://www.biblegateway.com/passage/?search=" + encodeURIComponent(ref) + "&version=RVR1960";
+
+/* ---------- Estado ---------- */
+const DEF_NOMBRES = {amarillo:"Importante", verde:"Promesa", azul:"Doctrina", rosa:"Para compartir"};
+const DEF_AJ = {fs:17.5, lh:1.7, tema:"sistema", nombres:{...DEF_NOMBRES}};
+const isLib = l => !!(l && l.tipo === "libro");
+const libKind = l => (l && l.fuente === "sermon") ? "Sermón" : "Libro";
+const diaLbl = (l, i) => isLib(l) ? ((l.dias[i] && l.dias[i].fecha) || ("Parte " + (i+1))) : (DIAS[i] || ("Día " + (i+1)));
+const S = {libros:[], view:"leyendo", estado:{}, allMarcas:[], allRecursos:[], ajustes:JSON.parse(JSON.stringify(DEF_AJ)), busca:"", nfiltro:null, nlec:"", db:null, sample:null, lessons:[], lec:null, dia:0, marcas:[], recursos:[], nota:"", tab:"notas", filtro:null, bibleRef:null, pending:null, editMark:null, answer:"", asking:false, unsubM:null, unsubR:null, unsubN:null, loadErr:false};
+
+/* ---------- Render de la lección ---------- */
+function blocksOf(day){
+  const arr = [];
+  (day.bloques||[]).forEach((b,i) => arr.push({key:"b"+i, ...b}));
+  (day.egw||[]).forEach((x,i) => arr.push({key:"e"+i, t:"egw", x}));
+  return arr;
+}
+function renderBlockHTML(text, marks){
+  const refs = findRefs(text);
+  const pts = new Set([0, text.length]);
+  marks.forEach(m => { pts.add(Math.max(0,Math.min(text.length,m.s))); pts.add(Math.max(0,Math.min(text.length,m.e))); });
+  refs.forEach(r => { pts.add(r.s); pts.add(r.e); });
+  const P = [...pts].sort((a,b)=>a-b); let html = "";
+  for (let i=0;i<P.length-1;i++){
+    const a=P[i], b=P[i+1]; if (a===b) continue;
+    let seg = esc(text.slice(a,b));
+    const r = refs.find(r => r.s<=a && r.e>=b);
+    if (r) seg = `<span class="ref" data-ref="${esc(r.ref)}">${seg}</span>`;
+    const ms = marks.filter(m => m.s<=a && m.e>=b);
+    if (ms.length){ const m = ms[ms.length-1]; seg = `<mark class="hl ${esc(m.c)}${m.n?" tiene-nota":""}" data-id="${esc(m.id)}">${seg}</mark>`; }
+    html += seg;
+  }
+  return html;
+}
+function currentDay(){ return S.lec && S.lec.dias ? S.lec.dias[S.dia] : null; }
+function renderReader(){
+  const R = $("#reader");
+  if (!S.lec){
+    if (S.loadErr) R.innerHTML = `<div class="empty"><h2>No se pudo abrir tu cuaderno</h2><p class="hint">Para guardar lecciones, subrayados y notas, abre esta página en claude.ai con tu cuenta. Revisa tu conexión y vuelve a abrirla.</p></div>`;
+    else if (S.db && !S.lessons.length) R.innerHTML = `<div class="empty"><h2>Todavía no hay lecciones</h2><p class="hint">Agrega la lección de esta semana: sube el PDF de la Guía de Estudio o pega el texto. También puedes pedirle a Claude en el chat: «carga la lección de esta semana en mi cuaderno».</p><div class="row"><button class="btn pri" type="button" data-act="import">+ Agregar lección</button></div></div>`;
+    return;
+  }
+  const d = currentDay(); if (!d){ R.innerHTML = ""; return; }
+  const ms = S.marcas.filter(m => m.dia === S.dia);
+  let h = `<div class="eyebrow">${esc(isLib(S.lec) ? libKind(S.lec) + " · " + S.lec.titulo + (S.lec.autor ? " · " + S.lec.autor : "") : S.lec.titulo ? "Lección " + (S.lec.numero||"") + " · " + S.lec.titulo : "")}</div>`;
+  h += `<div class="eyebrow" style="margin-top:6px;color:var(--accent)">${esc(d.fecha||DIAS[S.dia])}</div><div class="titlerow"><h1 class="daytitle">${esc(d.titulo||"")}</h1><button class="star" type="button" data-act="favDia" aria-pressed="${(est().favDias||[]).includes(S.dia)}" aria-label="Marcar este día como favorito">${(est().favDias||[]).includes(S.dia)?"★":"☆"}</button></div>`;
+  let egwOpen = false;
+  for (const b of blocksOf(d)){
+    const mk = ms.filter(m => m.b === b.key);
+    if (b.t === "egw" && !egwOpen){ egwOpen = true; h += `<div class="egwhead"><h2>Comentarios de Elena G. de White</h2><span class="hint">Según la lección</span></div>`; }
+    const lbl = b.t==="lee" ? `<span class="lbl">Lee para el estudio de esta semana</span>` : b.t==="mem" ? `<span class="lbl">Para memorizar</span>` : "";
+    h += `<p class="blk ${esc(b.t||"p")}">${lbl}<span class="txt" data-b="${b.key}">${renderBlockHTML(b.x||"", mk)}</span></p>`;
+  }
+  const leido = (est().leidos||[]).includes(S.dia);
+  h += `<div class="dayend"><button class="btn ${leido?"":"pri"}" type="button" data-act="leido">${leido?"✓ Leído · desmarcar":isLib(S.lec)?"✓ Marcar como leído":"✓ Marcar este día como leído"}</button>${S.dia < S.lec.dias.length-1 ? `<button class="btn" type="button" data-act="nextDay">${isLib(S.lec)?"Siguiente: " + esc(diaLbl(S.lec,S.dia+1)) + " →":"Siguiente día →"}</button>` : ""}</div>`;
+  R.innerHTML = h;
+}
+function renderDays(){
+  const N = $("#days");
+  if (!S.lec){ N.innerHTML = ""; return; }
+  const lib = isLib(S.lec);
+  N.innerHTML = S.lec.dias.map((d,i) => `<button class="day" role="tab" type="button" data-dia="${i}" aria-selected="${i===S.dia}">${esc(diaLbl(S.lec,i))}${(est().leidos||[]).includes(i)?'<span class="dayok">✓</span>':""}${lib ? "" : `<small>${esc((d.fecha||"").replace(/^\S+\s/,"").replace(/ de .*/,""))}</small>`}</button>`).join("");
+  if (lib){ const sel = N.querySelector('[aria-selected="true"]'); if (sel) sel.scrollIntoView({inline:"center", block:"nearest"}); }
+}
+function renderLessonSelect(){
+  const titles = {creencias:"28 Creencias", ahora:"Leyendo ahora", diccionario:"Diccionario", lecciones:"Mis lecciones", favoritos:"Favoritos", leidos:"Leídos", notas:"Citas y notas", buscar:"Buscar", papelera:"Papelera", ajustes:"Configuración"};
+  if (S.view !== "leyendo"){ $("#hdrTitle").textContent = titles[S.view] || "Lámpara"; $("#hdrSub").textContent = "Lámpara"; return; }
+  $("#hdrTitle").textContent = S.lec ? (S.lec.titulo || "Lección") : "Lámpara";
+  $("#hdrSub").textContent = !S.lec ? "" : isLib(S.lec) ? (S.lec.autor || "Libro") + (currentDay() ? " · " + (currentDay().fecha||"") : "") : "Lección " + (S.lec.numero||"") + (currentDay() ? " · " + (currentDay().fecha||"") : "");
+}
+function est(id){ return S.estado[id || (S.lec && S.lec.id)] || {leidos:[], favDias:[], fav:false}; }
+async function setEst(id, patch){
+  if (!S.db) { toast("Abre la página en claude.ai para guardar."); return; }
+  const cur = est(id); const next = {leidos:cur.leidos||[], favDias:cur.favDias||[], fav:!!cur.fav, ...patch, t:Date.now()};
+  S.estado[id] = next; renderAll();
+  try{ await W.set("estado/" + id, next); }catch(err){ dbErr(err); }
+}
+function toggleIn(arr, v){ const a = (arr||[]).slice(); const i = a.indexOf(v); if (i>=0) a.splice(i,1); else a.push(v); return a.sort((x,y)=>x-y); }
+function derive(){
+  const id = S.lec && S.lec.id;
+  S.marcas = S.allMarcas.filter(m => m.lec===id && !m.borrado);
+  S.recursos = S.allRecursos.filter(r => r.lec===id && !r.borrado);
+}
+function lessonById(id){ return S.lessons.find(l => l.id===id); }
+
+/* ---------- Panel ---------- */
+function openMark(id){ S.editMark = id; openPanel("notas"); $("#pbody").scrollTop = 0; setTimeout(() => { const ta = $("#markNote"); if (ta){ ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); } }, 80); }
+function setTab(t){ S.tab = t; document.querySelectorAll(".ptab[data-tab]").forEach(b => b.setAttribute("aria-selected", String(b.dataset.tab===t))); renderPanel(); }
+function openPanel(t){ if (t) setTab(t); $("#panel").classList.add("open"); }
+function renderPanel(){
+  const P = $("#pbody"); const d = currentDay();
+  if (!S.lec || !d){ P.innerHTML = `<p class="hint">Cuando agregues una lección, aquí verás tus notas, los textos bíblicos del día, tus recursos y podrás preguntarle a Claude.</p>`; return; }
+  if (S.tab === "notas"){
+    const ms = S.marcas.filter(m => m.dia===S.dia && (!S.filtro || m.c===S.filtro)).sort((a,b)=>(a.b>b.b?1:a.b<b.b?-1:a.s-b.s));
+    let h = "";
+    if (S.editMark){
+      const m = S.marcas.find(x => x.id===S.editMark);
+      if (m) h += `<div class="card" style="border-color:var(--accent)"><div class="meta"><span class="dot ${esc(m.c)}"></span>${esc(COLORS[m.c]||"")}</div><div class="q">«${esc(m.q)}»</div>
+        <label class="f">Mi respuesta o nota<textarea id="markNote" placeholder="Escribe aquí tu respuesta o lo que quieres recordar">${esc(m.n||"")}</textarea></label>
+        <div class="row"><span class="hint">Color:</span>${Object.keys(COLORS).map(c=>`<button class="chip" type="button" data-recolor="${c}" aria-pressed="${m.c===c}"><span class="dot ${c}"></span> ${COLORS[c]}</button>`).join("")}</div>
+        <div class="row"><button class="btn pri" type="button" data-act="saveMark">Guardar nota</button><button class="btn" type="button" data-act="askMark">Preguntar a Claude</button><button class="btn ghost dangerbtn" type="button" data-act="delMark">Quitar subrayado</button><button class="btn ghost" type="button" data-act="closeMark">Cerrar</button></div></div>`;
+    }
+    h += `<div class="sec">Apuntes del día</div><textarea id="dayNote" placeholder="Ideas, respuestas a las preguntas, comentario para la clase…">${esc(S.nota)}</textarea><div class="status" id="noteStatus"></div>`;
+    h += `<div class="sec">Subrayados de hoy</div><div class="chips"><button class="chip" type="button" data-filtro="" aria-pressed="${!S.filtro}">Todos</button>${Object.keys(COLORS).map(c=>`<button class="chip" type="button" data-filtro="${c}" aria-pressed="${S.filtro===c}"><span class="dot ${c}"></span> ${COLORS[c]}</button>`).join("")}</div>`;
+    h += ms.length ? ms.map(m => `<div class="card"><div class="meta"><span class="dot ${esc(m.c)}"></span>${esc(COLORS[m.c]||"")}</div><div class="q">«${esc(m.q)}»</div>${m.n?`<div>${esc(m.n)}</div>`:""}<div class="row"><button class="btn ghost" type="button" data-goto="${esc(m.id)}">Ver en el texto</button><button class="btn ghost" type="button" data-edit="${esc(m.id)}">Editar</button></div></div>`).join("")
+      : `<p class="hint">Selecciona texto en la lección y elige un color para subrayarlo. Toca un subrayado para escribirle una nota.</p>`;
+    P.innerHTML = h;
+  } else if (S.tab === "biblia"){
+    const seen = new Set(); const refs = [];
+    for (const b of blocksOf(d)) for (const r of findRefs(b.x||"")) if (!seen.has(r.ref)){ seen.add(r.ref); refs.push(r.ref); }
+    let h = "";
+    if (S.bibleRef){
+      const vs = versesOf(S.bibleRef);
+      const body = vs && vs.length ? `<div class="verses">${vs.map(([n,t])=>`<p><sup>${n}</sup> ${esc(t)}</p>`).join("")}</div><div class="status">Reina-Valera 1909</div>`
+        : BIBLE ? `<p class="hint">No encontré este texto. Ábrelo en Reina-Valera 1960.</p>` : `<p class="hint" id="bibleLoading">Cargando el texto…</p>`;
+      if (!BIBLE) loadBible().then(() => { if (S.tab==="biblia") renderPanel(); }).catch(() => { const el = $("#bibleLoading"); if (el) el.textContent = "No se pudo cargar el texto. Ábrelo en Reina-Valera 1960."; });
+      h += `<div class="card" style="border-color:var(--accent)"><div class="q" style="font-weight:700">${esc(S.bibleRef)}</div>${body}<div class="row"><a class="lnk" href="${bgUrl(S.bibleRef)}" target="_blank" rel="noopener">Comparar en Reina-Valera 1960 ↗</a></div>
+      <div class="row"><button class="btn" type="button" data-act="explainRef">Explicar con Claude</button><button class="btn ghost" type="button" data-act="saveVerse">Guardar el versículo</button></div>
+      <div id="verseBox" hidden><label class="f">Pega aquí el texto del versículo<textarea id="verseText"></textarea></label><button class="btn pri" type="button" data-act="saveVerseOk">Guardar en Recursos</button></div></div>`;
+    }
+    h += `<div class="sec">Textos bíblicos de hoy</div>`;
+    h += refs.length ? `<div class="chips">${refs.map(r=>`<button class="chip" type="button" data-ref="${esc(r)}" aria-pressed="${S.bibleRef===r}">${esc(r)}</button>`).join("")}</div>` : `<p class="hint">Este día no tiene citas bíblicas con capítulo y versículo.</p>`;
+    h += `<div class="sec">Buscar otro texto</div><div class="row"><input type="text" id="refInput" placeholder="Ej.: Juan 3:16" style="flex:1;min-width:0"><button class="btn" type="button" data-act="openRef">Abrir</button></div>`;
+    h += `<p class="hint">Toca cualquier cita subrayada en azul dentro de la lección para abrirla aquí.</p>`;
+    P.innerHTML = h;
+  } else if (S.tab === "recursos"){
+    const rs = S.recursos.slice().sort((a,b)=>(b.t||0)-(a.t||0));
+    let h = `<div class="sec">Subir archivo</div><div class="row"><label class="btn pri" for="fileInG" style="display:inline-flex;align-items:center;gap:6px">📎 Subir archivo</label><span class="status" id="upStatus">PDF, fotos o texto · hasta 20 MB</span></div>`;
+    h += `<div class="sec">Agregar recurso</div>
+      <input type="text" id="rTitle" placeholder="Título (ej.: Comentario bíblico adventista, Isa. 65:20)">
+      <textarea id="rText" placeholder="Pega aquí el texto: comentario bíblico, cita de Elena G. de White, notas del video del pastor…"></textarea>
+      <input type="url" id="rUrl" placeholder="Enlace (opcional)">
+      <div class="row"><button class="btn pri" type="button" data-act="addRes">Guardar recurso</button></div>`;
+    h += `<div class="sec">Recursos de esta lección</div>`;
+    h += rs.length ? rs.map(r => `<div class="card"><div style="font-weight:700">${esc(r.titulo||"Sin título")}</div>${r.asset && /^image\//.test(r.tipo||"") ? `<img src="/_blob/${esc(r.asset)}" alt="${esc(r.titulo||"Imagen")}" style="border-radius:8px;border:1px solid var(--line)">` : ""}${r.asset && !/^image\//.test(r.tipo||"") ? `<div class="row"><button class="btn" type="button" data-fileview="${esc(r.asset)}" data-fid="${esc(r.id)}" data-ftipo="${esc(r.tipo||"")}" data-ftit="${esc(r.titulo||"")}">${r.tipo==="application/pdf"?"Abrir PDF":"Abrir archivo"}</button>${r.tipo==="application/pdf" && S.canEdit!==false ? `<button class="btn ghost" type="button" data-pdflec="${esc(r.asset)}">Convertir en lección</button>` : ""}</div>` : ""}${r.texto?`<div class="q" style="white-space:pre-wrap">${esc(r.texto)}</div>`:""}${r.url?`<a class="lnk" href="${esc(r.url)}" target="_blank" rel="noopener">Abrir enlace ↗</a>`:""}<div class="row"><span class="status">${esc(r.dia!=null?DIAS[r.dia]:"Toda la semana")}</span><button class="btn ghost dangerbtn" type="button" data-delres="${esc(r.id)}">Borrar</button></div></div>`).join("") : `<p class="hint">Aquí quedan guardados los comentarios bíblicos, citas y enlaces que agregues a esta lección.</p>`;
+    h += `<div class="sec">Enlaces útiles</div><div class="chips"><a class="chip lnk" href="https://egwwritings.org" target="_blank" rel="noopener">EGW Writings ↗</a><a class="chip lnk" href="https://sabbath-school.adventech.io/resources/es/ss" target="_blank" rel="noopener">Lección en línea ↗</a><a class="chip lnk" href="https://www.biblegateway.com/versions/Reina-Valera-1960-RVR1960-Biblia/" target="_blank" rel="noopener">Biblia RVR1960 ↗</a></div>`;
+    P.innerHTML = h;
+  } else {
+    let h = "";
+    if (!S.sample) h += `<p class="hint">Preguntarle a Claude desde aquí funciona al abrir la página en claude.ai.</p>`;
+    if (S.askQuote) h += `<div class="card"><div class="meta">Frase seleccionada</div><div class="q">«${esc(S.askQuote)}»</div><div class="row"><button class="btn ghost" type="button" data-act="dropQuote">Quitar frase</button></div></div>`;
+    h += `<label class="f">Tu pregunta<textarea id="askText" placeholder="${S.askQuote ? "Escribe tu pregunta sobre esta frase, o toca Preguntar para que te la explique" : "Ej.: ¿Qué significa «a la ley y al testimonio» en Isaías 8:20?"}">${esc(S.askDraft||"")}</textarea></label>
+      <div class="row"><button class="btn pri" type="button" data-act="ask" ${S.asking||!S.sample?"disabled":""}>${S.asking?"Pensando…":"Preguntar"}</button><button class="btn ghost" type="button" data-act="askComment" ${S.asking||!S.sample?"disabled":""}>Comentario para la clase</button></div>
+      <p class="hint">Claude responde con la lección de hoy como contexto, usando la Biblia como fuente principal y separando lo que dice la lección, la Biblia y Elena G. de White.</p>`;
+    if (S.answer){
+      h += `<div class="status">Pregunta: ${esc(S.lastQ||"")}</div><div class="answer" id="answer">${esc(S.answer)}</div>`;
+      if (!S.asking) h += `<div class="sec" style="margin-top:8px">Ajustar respuesta</div><div class="chips">${Object.entries(FOLLOW).map(([k,v])=>`<button class="chip" type="button" data-follow="${k}">${esc(v[0])}</button>`).join("")}</div>
+        <div class="row"><button class="btn" type="button" data-act="saveAnswer">Guardar en Recursos</button><button class="btn ghost" type="button" data-act="copyAnswer">Copiar</button><button class="btn ghost" type="button" data-act="clearAnswer">Nueva pregunta</button></div>`;
+    }
+    P.innerHTML = h;
+  }
+}
+
+/* ---------- Sin conexión: copia local y cola de cambios ---------- */
+const QKEY = "cs_cola";
+function cola(){ try{ return JSON.parse(store.get(QKEY)||"[]"); }catch(_){ return []; } }
+function setCola(q){ store.set(QKEY, JSON.stringify(q)); updateNet(); }
+function localApply(op, path, data){
+  const [col, id] = path.split("/"); const arr = col==="marcas" ? S.allMarcas : col==="recursos" ? S.allRecursos : null;
+  if (col==="estado"){ if (op==="del") delete S.estado[id]; else S.estado[id] = {...(op==="update"?S.estado[id]:{}), ...data}; }
+  else if (arr){ const i = arr.findIndex(x => x.id===id);
+    if (op==="del"){ if (i>=0) arr.splice(i,1); }
+    else if (op==="update"){ if (i>=0) arr[i] = {...arr[i], ...data}; }
+    else { const doc = {id, ...data}; if (i>=0) arr[i] = doc; else arr.push(doc); } }
+  saveCache(); derive(); if (S.view==="leyendo") renderReader(); else renderView(); renderDays();
+}
+function withTimeout(pr, ms){ return Promise.race([pr, new Promise((_,rej) => setTimeout(() => rej({code:"timeout"}), ms))]); }
+const PRIV = ["marcas","recursos","notas","estado","ajustes"];
+function P(col){ return S.uid ? "data/users/" + S.uid + "/perfil/" + col : col; }
+function mapPath(path){ const i = path.indexOf("/"); const col = path.slice(0,i); return PRIV.includes(col) ? P(col) + path.slice(i) : path; }
+async function migrate(){
+  if (!S.uid || !S.owner || store.get("cs_migr_" + S.uid)) return;
+  let moved = 0;
+  for (const col of PRIV){
+    try{
+      const snap = await S.db.collection(col).get();
+      for (const d of snap.docs){ await S.db.doc(P(col) + "/" + d.id).set(d.data()); await S.db.doc(col + "/" + d.id).delete(); moved++; }
+    }catch(err){ return; }
+  }
+  store.set("cs_migr_" + S.uid, "1");
+  if (moved) toast("Tus notas ahora son privadas");
+}
+async function run(op, path, data){
+  if (!S.db) throw {code:"not_granted"};
+  const ref = S.db.doc(mapPath(path));
+  if (op==="set") return ref.set(data); if (op==="update") return ref.update(data); return ref.delete();
+}
+async function write(op, path, data){
+  if (S.db && !S.uid && PRIV.includes(path.split("/")[0]) && S.owner === false){ toast("Inicia sesión en Claude para guardar tus notas."); return; }
+  if (false){
+    localApply(op, path, data); setCola([...cola(), {op, path, data}]); return;
+  }
+  try{ await withTimeout(run(op, path, data), 9000); }
+  catch(err){
+    const c = err && err.code;
+    if (c==="unavailable" || c==="timeout" || !navigator.onLine){ localApply(op, path, data); setCola([...cola(), {op, path, data}]); return; }
+    throw err;
+  }
+}
+const W = {
+  set:(path, data) => write("set", path, data),
+  update:(path, data) => write("update", path, data),
+  del:(path) => write("del", path),
+  add:async (col, data) => { const id = S.db ? S.db.collection(P(col)).doc().id || Math.random().toString(36).slice(2) : Math.random().toString(36).slice(2); await write("set", col + "/" + id, data); return {id}; }
+};
+let flushing = false;
+async function flush(){
+  if (flushing || !S.db || !navigator.onLine) return; flushing = true;
+  let q = cola();
+  while (q.length){ try{ await withTimeout(run(q[0].op, q[0].path, q[0].data), 9000); q = cola().slice(1); setCola(q); } catch(err){ if (err && (err.code==="invalid_argument" || err.code==="transform_error")){ q = cola().slice(1); setCola(q); continue; } break; } }
+  flushing = false; updateNet();
+  if (!q.length && S.hadQueue){ S.hadQueue = false; toast("Tus cambios se guardaron"); }
+}
+/* ---------- Lámpara sin Internet: paquete y cambios ---------- */
+const blobToB64 = blob => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || ""); r.onerror = () => rej(r.error); r.readAsDataURL(blob); });
+const b64ToBlob = (b64, tipo) => { const bin = atob(b64); const u = new Uint8Array(bin.length); for (let i=0;i<bin.length;i++) u[i] = bin.charCodeAt(i); return new Blob([u], {type:tipo}); };
+async function offPack(){
+  if (!S.db || !navigator.onLine){ toast("Abre Lámpara con Internet para preparar el paquete."); return; }
+  if (!S.downloads){ toast("Esta vista no permite descargar archivos. Abre Lámpara en claude.ai."); return; }
+  toast("Preparando el paquete… espera unos segundos");
+  try{
+    const docs = {};
+    const lec = await S.db.collection("lecciones").get(); lec.docs.forEach(d => { docs["lecciones/" + d.id] = d.data(); });
+    const cr = await S.db.collection("creencias").get(); cr.docs.forEach(d => { docs["creencias/" + d.id] = d.data(); });
+    for (const col of PRIV){ const sn = await S.db.collection(P(col)).get(); sn.docs.forEach(d => { docs[P(col) + "/" + d.id] = d.data(); }); }
+    const assets = {}; let fallas = 0;
+    const recs = Object.entries(docs).filter(([k,v]) => k.startsWith(P("recursos") + "/") && v.asset && !v.borrado).map(([k,v]) => v);
+    for (const r of recs){ if (assets[r.asset]) continue; try{ const resp = await fetch("/_blob/" + r.asset); if (!resp.ok) throw 0; const b = await resp.blob(); assets[r.asset] = {tipo: r.tipo || b.type, b64: await blobToB64(b)}; }catch(_){ fallas++; } }
+    const libros = {}; for (const u of ["libros/semana-gratitud-2026.json", "libros/dar-como-dios-manda.json"]){ try{ const r = await fetch(u); if (r.ok) libros[u] = await r.json(); }catch(_){} }
+    const pkg = {app:"lampara", v:1, uid:S.uid || "local", creado:Date.now(), docs, assets, libros};
+    const fecha = new Date().toISOString().slice(0,10);
+    await S.downloads.save({filename:"lampara-paquete-" + fecha + ".json", data:new Blob([JSON.stringify(pkg)], {type:"application/json"})});
+    toast("Paquete listo: " + Object.keys(assets).length + " archivos" + (fallas ? " (" + fallas + " no se pudieron incluir)" : ""));
+  }catch(err){ const c = err && err.code; toast(c==="declined" ? "Descarga cancelada" : "No se pudo preparar el paquete. Inténtalo de nuevo."); }
+}
+async function recibirCambios(f){
+  let p; try{ p = JSON.parse(await f.text()); }catch(_){ toast("Ese archivo no se pudo leer."); return; }
+  if (!p || p.app !== "lampara-cambios" || !Array.isArray(p.cambios)){ toast("Ese archivo no es de cambios de Lámpara."); return; }
+  if (!S.db){ toast("Abre Lámpara con Internet para recibir los cambios."); return; }
+  toast("Recibiendo cambios…");
+  const map = {};
+  for (const [id, a] of Object.entries(p.assets || {})){ try{ if (!S.assets) throw 0; const up = await S.assets.upload(b64ToBlob(a.b64, a.tipo)); map[id] = up.id; }catch(_){} }
+  const last = new Map(); for (const c of p.cambios) last.set(c.path, c);
+  let n = 0;
+  for (const c of last.values()){
+    const path = c.path.replace(/^data\/users\/[^/]+\/perfil\//, "");
+    let data = c.data; if (data && data.asset && map[data.asset]) data = {...data, asset: map[data.asset]};
+    if (data && data.asset && p.assets && p.assets[data.asset] && !map[data.asset]) continue;
+    try{ await write(c.op === "del" ? "del" : "set", path, data); n++; }catch(_){}
+  }
+  toast(n ? "Listo: se recibieron " + n + " cambios del celular" : "No había cambios nuevos");
+}
+document.addEventListener("change", async e => { if (e.target.id !== "cambiosIn") return; const f = e.target.files && e.target.files[0]; e.target.value = ""; closeDrawer(); if (f) await recibirCambios(f); });
+function updateNet(){
+  const n = cola().length; if (n) S.hadQueue = true;
+  const off = false; const el = $("#netbar");
+  el.hidden = !(off || n);
+  el.textContent = off ? "Sin conexión: puedes seguir leyendo y anotando. Tus cambios se guardarán al volver la señal." + (n ? " (" + n + " pendientes)" : "") : n ? "Guardando " + n + " cambios pendientes…" : "";
+}
+window.addEventListener("online", () => { updateNet(); flush(); });
+window.addEventListener("offline", updateNet);
+let cacheT = null;
+function saveCache(){ clearTimeout(cacheT); cacheT = setTimeout(() => { try{ localStorage.setItem("cs_cache", JSON.stringify({lessons:S.lessons, marcas:S.allMarcas, recursos:S.allRecursos, estado:S.estado, t:Date.now()})); }catch(_){} }, 400); }
+function loadCache(){
+  try{ const c = JSON.parse(localStorage.getItem("cs_cache")||"null"); if (!c) return false;
+    S.lessons = c.lessons||[]; S.allMarcas = c.marcas||[]; S.allRecursos = c.recursos||[]; S.estado = c.estado||{};
+    const q = cola(); for (const it of q) { /* re-apply pending changes */ const [col,id] = it.path.split("/"); const arr = col==="marcas"?S.allMarcas:col==="recursos"?S.allRecursos:null; if (col==="estado") S.estado[id] = {...(S.estado[id]||{}), ...(it.data||{})}; else if (arr){ const i = arr.findIndex(x=>x.id===id); if (it.op==="del"){ if (i>=0) arr.splice(i,1); } else if (i>=0) arr[i] = {...arr[i], ...it.data}; else arr.push({id, ...it.data}); } }
+    if (S.lessons.length){ const want = store.get("cs_lec"); selectLesson(S.lessons.some(l=>l.id===want) ? want : S.lessons[0].id); S.fromCache = true; return true; }
+  }catch(_){}
+  return false;
+}
+function mergePending(arr, col){
+  const q = cola().filter(it => it.path.startsWith(col + "/")); if (!q.length) return arr;
+  const out = arr.slice();
+  for (const it of q){ const id = it.path.split("/")[1]; const i = out.findIndex(x=>x.id===id); if (it.op==="del"){ if (i>=0) out.splice(i,1); } else if (i>=0) out[i] = {...out[i], ...it.data}; else out.push({id, ...it.data}); }
+  return out;
+}
+
+/* ---------- Datos ---------- */
+function toast(t){ const el = document.createElement("div"); el.className="toast"; el.textContent=t; document.body.appendChild(el); setTimeout(()=>el.remove(), 2200); }
+function dbErr(e){ const c = e && e.code; toast(c==="quota_exceeded" ? "Se llenó el espacio del cuaderno. Borra recursos antiguos." : c==="not_granted" ? "Abre la página en claude.ai para guardar." : "No se pudo guardar. Inténtalo de nuevo."); }
+function selectLesson(id, keepDay){
+  const l = S.lessons.find(x => x.id===id) || S.lessons[0]; if (!l) { S.lec=null; renderAll(); return; }
+  const changed = !S.lec || S.lec.id !== l.id; S.lec = l;
+  if (changed){
+    store.set("cs_lec", l.id);
+    if (!keepDay){ const sd = +store.get("cs_dia_"+l.id); S.dia = Number.isInteger(sd) && sd < l.dias.length ? sd : todayIndex(l); }
+    S.editMark=null; S.bibleRef=null; S.answer="";
+    subscribeLesson();
+  }
+  renderAll();
+}
+function todayIndex(l){ if (isLib(l)) return 0; const wd = new Date().getDay(); const idx = (wd+1)%7; return idx < l.dias.length ? idx : 0; }
+function subscribeLesson(){
+  if (!S.db || !S.lec) return;
+  derive();
+  subscribeNote();
+}
+function noteId(){ return S.lec.id + "__" + S.dia; }
+function subscribeNote(){
+  if (!S.db || !S.lec) return;
+  S.unsubN && S.unsubN(); S.nota="";
+  S.unsubN = S.db.doc(mapPath("notas/" + noteId())).onSnapshot(s => { const t = s.exists ? (s.data().texto||"") : ""; const ta = $("#dayNote"); if (ta && document.activeElement===ta) return; S.nota = t; if (ta) ta.value = t; }, e => {});
+}
+function renderPanelKeepFocus(){ const a = document.activeElement; if (a && (a.tagName==="TEXTAREA"||a.tagName==="INPUT") && $("#pbody").contains(a)) return; renderPanel(); }
+function renderAll(){ derive(); renderLessonSelect(); renderDays(); if (S.view==="leyendo") renderReader(); else renderView(); renderPanel(); }
+
+async function boot(){
+  renderPanel(); updateNet();
+  loadCache();
+  const timer = setTimeout(() => { if (S.lessons.length) return; if (!S.lessons.length){ S.loadErr = !S.db; renderReader(); } }, 10000);
+  const claude = window.claude;
+  if (!claude || !claude.use){ S.loadErr = true; renderReader(); return; }
+  claude.use("assets").then(a => { S.assets = a; if (S.tab==="recursos") renderPanel(); }).catch(()=>{});
+  claude.use("sample").then(s => { S.sample = s; if (S.tab==="claude") renderPanel(); }).catch(()=>{});
+  claude.use("downloads").then(d => { S.downloads = d; }).catch(()=>{});
+  const LIBROS = ["libros/semana-gratitud-2026.json", "libros/dar-como-dios-manda.json"];
+  Promise.all(LIBROS.map(u => window.LamparaLocal.libro(u).catch(() => null))).then(arr => {
+    const js = arr.filter(j => j && Array.isArray(j.dias) && j.dias.length); if (!js.length) return;
+    S.libros = js; S.lessons = [...S.lessons.filter(l => !isLib(l)), ...js]; saveCache();
+    if (!S.lec){ const want = store.get("cs_lec"); selectLesson(S.lessons.some(l => l.id===want) ? want : S.lessons[0].id); }
+    else { const f = js.find(j => j.id === S.lec.id); if (f) S.lec = f; renderAll(); }
+  }).catch(()=>{});
+  const db = await claude.use("db").catch(()=>null);
+  if (!db){ clearTimeout(timer); S.loadErr = true; renderReader(); return; }
+  S.db = db;
+  const user = await claude.use("user").catch(()=>null);
+  if (user){ try{ S.uid = await user.id(); }catch(_){} try{ S.owner = await user.isOwner(); }catch(_){} try{ S.canEdit = await user.canEdit(); }catch(_){} }
+  if (S.view !== "leyendo") renderView();
+  await migrate();
+  setTimeout(flush, 1500);
+  db.collection(P("marcas")).onSnapshot(snap => { S.allMarcas = mergePending(snap.docs.map(d => ({id:d.id, ...d.data()})), "marcas"); saveCache(); derive(); if (S.view==="leyendo") renderReader(); else renderView(); if (S.tab==="notas") renderPanelKeepFocus(); }, e => {});
+  db.collection(P("recursos")).onSnapshot(snap => { S.allRecursos = mergePending(snap.docs.map(d => ({id:d.id, ...d.data()})), "recursos"); saveCache(); derive(); if (S.view!=="leyendo") renderView(); if (S.tab==="recursos") renderPanelKeepFocus(); }, e => {});
+  db.collection(P("estado")).onSnapshot(snap => { const o = {}; snap.docs.forEach(d => o[d.id] = d.data()); for (const it of cola()) if (it.path.startsWith("estado/")) o[it.path.split("/")[1]] = {...(o[it.path.split("/")[1]]||{}), ...it.data}; S.estado = o; saveCache(); renderDays(); if (S.view==="leyendo") renderReader(); else renderView(); }, e => {});
+  db.doc(P("ajustes") + "/general").onSnapshot(sn => { if (sn.exists){ applyAjustes({...DEF_AJ, ...sn.data(), nombres:{...DEF_NOMBRES, ...(sn.data().nombres||{})}}); if (S.view==="ajustes") renderView(); } }, e => {});
+  db.doc("creencias/28").onSnapshot(sn => { if (sn.exists){ S.creencias = sn.data(); if (S.view==="creencias") renderView(); } }, e => {});
+  db.collection("lecciones").onSnapshot(snap => {
+    clearTimeout(timer);
+    const fresh = snap.docs.map(d => ({id:d.id, ...d.data()})).filter(l => Array.isArray(l.dias) && l.dias.length).sort((a,b) => (b.orden||0)-(a.orden||0) || String(b.id).localeCompare(String(a.id)));
+    if (!fresh.length && snap.metadata.fromCache && S.lessons.length) return;
+    S.lessons = [...fresh, ...S.libros]; saveCache();
+    if (!snap.metadata.fromCache || S.lessons.length){
+      const want = S.lec ? S.lec.id : store.get("cs_lec");
+      if (S.lessons.length) selectLesson(S.lessons.some(l=>l.id===want) ? want : S.lessons[0].id, true);
+      else { S.lec=null; renderAll(); }
+      if (S.lec){ const fresh = S.lessons.find(l=>l.id===S.lec.id); if (fresh){ S.lec = fresh; renderAll(); } }
+    }
+  }, e => { clearTimeout(timer); S.loadErr = true; renderReader(); });
+}
+
+/* ---------- Selección y subrayado ---------- */
+function offsetIn(el, node, off){ const r = document.createRange(); r.selectNodeContents(el); r.setEnd(node, off); return r.toString().length; }
+let selT = null;
+document.addEventListener("selectionchange", () => { clearTimeout(selT); selT = setTimeout(checkSel, 180); });
+function checkSel(){
+  const bar = $("#selbar"); const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount){ if (!bar.matches(":hover")) { bar.hidden = true; S.pending=null; } return; }
+  const rng = sel.getRangeAt(0);
+  const a = (rng.startContainer.nodeType===1?rng.startContainer:rng.startContainer.parentElement)?.closest("[data-b]");
+  const b = (rng.endContainer.nodeType===1?rng.endContainer:rng.endContainer.parentElement)?.closest("[data-b]");
+  if (!a || !b){ bar.hidden = true; S.pending=null; return; }
+  let el = a, s = offsetIn(a, rng.startContainer, rng.startOffset), e;
+  if (a === b) e = offsetIn(a, rng.endContainer, rng.endOffset); else e = a.textContent.length;
+  if (e - s < 1) { bar.hidden = true; return; }
+  const q = a.textContent.slice(s, e).trim(); if (!q) return;
+  const inside = S.marcas.find(m => m.dia===S.dia && m.b===el.dataset.b && m.s<=s+1 && m.e>=e-1);
+  if (inside){ bar.hidden = true; S.pending = null; try{ sel.removeAllRanges(); }catch(_){} openMark(inside.id); return; }
+  S.pending = {b: el.dataset.b, s, e, q};
+  bar.hidden = false;
+}
+$("#selbar").addEventListener("mousedown", e => e.preventDefault());
+$("#selbar").addEventListener("click", async e => {
+  const btn = e.target.closest("button"); if (!btn || !S.pending) return;
+  const p = S.pending; const color = btn.dataset.color || "amarillo";
+  if (btn.dataset.act === "dicc"){ window.getSelection().removeAllRanges(); $("#selbar").hidden = true; S.dPal = p.q.slice(0,80); setView("diccionario"); defineWord(); return; }
+  if (btn.dataset.act === "claude"){
+    S.askQuote = p.q; S.askDraft = ""; window.getSelection().removeAllRanges(); $("#selbar").hidden = true; openPanel("claude"); return;
+  }
+  if (!S.db){ toast("Abre la página en claude.ai para guardar subrayados."); return; }
+  if (S.saving) return;
+  const dup = S.marcas.find(m => m.dia===S.dia && m.b===p.b && Math.max(m.s,p.s) < Math.min(m.e,p.e) && Math.abs(m.s-p.s)<=2 && Math.abs(m.e-p.e)<=2);
+  if (dup){
+    window.getSelection().removeAllRanges(); $("#selbar").hidden = true; S.pending = null;
+    if (btn.dataset.color && dup.c !== color){ try{ await W.update("marcas/"+dup.id, {c:color}); }catch(err){ dbErr(err); } }
+    openMark(dup.id); return;
+  }
+  S.saving = true;
+  const data = {lec:S.lec.id, dia:S.dia, b:p.b, s:p.s, e:p.e, c:color, q:p.q, n:"", t:Date.now()};
+  try{
+    const ref = await W.add("marcas", data);
+    window.getSelection().removeAllRanges(); $("#selbar").hidden = true; S.pending = null;
+    if (btn.dataset.act === "nota") openMark(ref.id);
+  }catch(err){ dbErr(err); }
+  S.saving = false;
+});
+
+/* ---------- Clicks ---------- */
+document.addEventListener("click", async e => {
+  const t = e.target;
+  const day = t.closest(".day"); if (day){ goDay(+day.dataset.dia); return; }
+  const tab = t.closest(".ptab[data-tab]"); if (tab){ setTab(tab.dataset.tab); return; }
+  if (t.closest("#pclose")){ $("#panel").classList.remove("open"); return; }
+  const op = t.closest("[data-open]"); if (op){ openPanel(op.dataset.open); return; }
+  const ref = t.closest(".ref, .chip[data-ref]");
+  if (ref && window.getSelection().isCollapsed && S.view !== "leyendo"){ openVerse(ref.dataset.ref); return; }
+  if (ref && window.getSelection().isCollapsed){ S.bibleRef = ref.dataset.ref; openPanel("biblia"); return; }
+  const mk = t.closest("mark.hl");
+  if (mk && window.getSelection().isCollapsed){ openMark(mk.dataset.id); return; }
+  const ed = t.closest("[data-edit]"); if (ed){ openMark(ed.dataset.edit); return; }
+  const gt = t.closest("[data-goto]"); if (gt){ const m = document.querySelector(`mark[data-id="${CSS.escape(gt.dataset.goto)}"]`); if (m){ $("#panel").classList.remove("open"); m.scrollIntoView({behavior:"smooth",block:"center"}); } return; }
+  const fl = t.closest("[data-filtro]"); if (fl){ S.filtro = fl.dataset.filtro || null; renderPanel(); return; }
+  const rc = t.closest("[data-recolor]"); if (rc){ const m = S.marcas.find(x=>x.id===S.editMark); if (m && S.db){ try{ await W.update("marcas/"+m.id, {c:rc.dataset.recolor}); }catch(err){ dbErr(err); } } return; }
+  const dr = t.closest("[data-delres]"); if (dr){ const id = dr.dataset.delres; if (dr.dataset.confirm){ try{ await W.update("recursos/"+id, {borrado:Date.now()}); toast("Enviado a la Papelera"); }catch(err){ dbErr(err); } } else { dr.dataset.confirm="1"; dr.textContent="¿Borrar? Toca otra vez"; } return; }
+  const fw = t.closest("[data-follow]"); if (fw){ follow(fw.dataset.follow); return; }
+  const vw = t.closest("[data-view]"); if (vw){ setView(vw.dataset.view); return; }
+  const ol = t.closest("[data-openlec]"); if (ol){ openLesson(ol.dataset.openlec, ol.dataset.dia!=null && ol.dataset.dia!=="" ? +ol.dataset.dia : null, ol.dataset.mark||null, ol.dataset.blk||null); return; }
+  const fl2 = t.closest("[data-favlec]"); if (fl2){ const id = fl2.dataset.favlec; await setEst(id, {fav: !est(id).fav}); return; }
+  const nf = t.closest("[data-nfiltro]"); if (nf){ S.nfiltro = nf.dataset.nfiltro || null; renderView(); return; }
+  const rst = t.closest("[data-restore]"); if (rst){ const [col,id] = rst.dataset.restore.split("/"); try{ await W.update(col+"/"+id, {borrado:0}); toast("Restaurado"); }catch(err){ dbErr(err); } return; }
+  const pd = t.closest("[data-purge]"); if (pd){ if (!pd.dataset.confirm){ pd.dataset.confirm="1"; pd.textContent="¿Seguro? No se puede deshacer"; return; } const [col,id] = pd.dataset.purge.split("/"); const rr = col==="recursos" ? S.allRecursos.find(x=>x.id===id) : null; if (rr && rr.asset && S.assets){ try{ await S.assets.delete(rr.asset); }catch(_){} } try{ await W.del(col+"/"+id); toast("Borrado para siempre"); }catch(err){ dbErr(err); } return; }
+  const dw = t.closest("[data-dword]"); if (dw){ S.dPal = dw.dataset.dword; defineWord(); return; }
+  const fv = t.closest("[data-fileview]"); if (fv){ openFile(fv.dataset.fileview, fv.dataset.ftipo, fv.dataset.ftit, fv.dataset.fid); return; }
+  const fd = t.closest("[data-favdoc]"); if (fd){ const r = S.allRecursos.find(x=>x.id===fd.dataset.favdoc); if (r) await W.update("recursos/"+r.id, {fav:!r.fav}).catch(dbErr); return; }
+  const ld = t.closest("[data-leidodoc]"); if (ld){ const r = S.allRecursos.find(x=>x.id===ld.dataset.leidodoc); if (r){ await W.update("recursos/"+r.id, {leido:!r.leido}).catch(dbErr); if (!r.leido) toast("Marcado como leído"); } return; }
+  const fll = t.closest("[data-favlec2]"); if (fll){ const id = fll.dataset.favlec2; await setEst(id, {fav:!est(id).fav}); return; }
+  if (t.closest("#dOffPack")){ closeDrawer(); offPack(); return; }
+  if (t.closest("#fvShare")){ shareFile(); return; }
+  if (t.closest("#vsShare")){ shareVerse(); return; }
+  if (t.closest("#fvClose")){ closeFile(); if (S.view==="ahora") renderView(); return; }
+  const ac = t.closest("[data-askcr]"); if (ac){ const it = (S.creencias.secciones||[]).flatMap(x=>x.items).find(x=>String(x.n)===ac.dataset.askcr); if (it){ setView("leyendo"); S.askQuote = "Creencia " + it.n + ": " + it.titulo; S.askDraft = "Explícame esta creencia con sus textos bíblicos y un ejemplo de la vida diaria."; openPanel("claude"); } return; }
+  const vr = t.closest("[data-vref]"); if (vr){ e.preventDefault(); openVerse(vr.dataset.vref); return; }
+  if (t.closest("#vsClose") || t.id === "versesheet"){ $("#versesheet").hidden = true; return; }
+  if (t.closest("#vsSave")){ const ref = S.vsRef; const vs = versesOf(ref); if (vs && vs.length && S.lec){ await addRecurso({titulo:ref + " (RV 1909)", texto:vs.map(([n,x])=>n+" "+x).join("\n"), url:bgUrl(ref), dia:S.dia}); } return; }
+  const zm = t.closest("[data-zoom]"); if (zm){ S.fvZoom = Math.max(0.6, Math.min(3, (S.fvZoom||1) + (+zm.dataset.zoom))); renderPdfPages(S.fvPg); return; }
+  const pl = t.closest("[data-pdflec]"); if (pl){ openImport(); const stt = $("#impStatus"); stt.textContent = "Leyendo el PDF…"; try{ const buf = await (await fetch("/_blob/" + pl.dataset.pdflec)).arrayBuffer(); $("#pasteIn").value = await pdfText(buf); stt.textContent = ""; doParse(); }catch(err){ stt.textContent = "No se pudo leer el PDF."; } return; }
+  const tm = t.closest("[data-tema]"); if (tm){ saveAjustes({tema: tm.dataset.tema}); return; }
+  const act = t.closest("[data-act]"); if (!act) return;
+  const a = act.dataset.act;
+  if (a==="import") return openImport();
+  if (a==="favDia"){ await setEst(S.lec.id, {favDias: toggleIn(est().favDias, S.dia)}); return; }
+  if (a==="leido"){ const was = (est().leidos||[]).includes(S.dia); await setEst(S.lec.id, {leidos: toggleIn(est().leidos, S.dia)}); if (!was) toast("¡Día marcado como leído!"); return; }
+  if (a==="defineGo"){ S.dPal = ($("#dIn").value||"").trim(); defineWord(); return; }
+  if (a==="dSave"){ if (S.lec) await addRecurso({titulo:"Diccionario: " + S.dWord, texto:S.dRes, url:"", dia:S.dia}); return; }
+  if (a==="nextDay"){ goDay(S.dia+1); return; }
+  if (a==="emptyTrash"){ if (!act.dataset.confirm){ act.dataset.confirm="1"; act.textContent="¿Vaciar todo? No se puede deshacer"; return; } const items = [...S.allMarcas.filter(m=>m.borrado).map(m=>"marcas/"+m.id), ...S.allRecursos.filter(r=>r.borrado).map(r=>"recursos/"+r.id)]; for (const r of S.allRecursos.filter(r=>r.borrado && r.asset)){ if (S.assets) try{ await S.assets.delete(r.asset); }catch(_){} }
+    for (const pth of items){ try{ await W.del(pth); }catch(err){} } toast("Papelera vaciada"); return; }
+  if (a==="resetAj"){ saveAjustes(JSON.parse(JSON.stringify(DEF_AJ))); return; }
+  if (a==="saveNombres"){ const n = {}; for (const c of Object.keys(DEF_NOMBRES)){ n[c] = ($("#nom_"+c).value||"").trim() || DEF_NOMBRES[c]; } saveAjustes({nombres:n}); toast("Nombres guardados"); return; }
+  if (a==="closeMark"){ S.editMark=null; renderPanel(); return; }
+  if (a==="saveMark"){ const v = $("#markNote").value.trim(); try{ await W.update("marcas/"+S.editMark, {n:v}); toast("Nota guardada"); S.editMark=null; renderPanel(); }catch(err){ dbErr(err); } return; }
+  if (a==="delMark"){ if (!act.dataset.confirm){ act.dataset.confirm="1"; act.textContent="¿Quitar? Toca otra vez"; return; } try{ await W.update("marcas/"+S.editMark, {borrado:Date.now()}); S.editMark=null; renderPanel(); toast("Enviado a la Papelera"); }catch(err){ dbErr(err); } return; }
+  if (a==="askMark"){ const m = S.marcas.find(x=>x.id===S.editMark); if (m){ S.askQuote = m.q; S.askDraft = ""; setTab("claude"); setTimeout(()=>$("#askText")?.focus(), 80); } return; }
+  if (a==="openRef"){ const v = $("#refInput").value.trim(); if (v){ const f = findRefs(v); S.bibleRef = f.length ? f[0].ref : v; renderPanel(); } return; }
+  if (a==="saveVerse"){ const vs = versesOf(S.bibleRef); if (vs && vs.length){ await addRecurso({titulo:S.bibleRef + " (RV 1909)", texto:vs.map(([n,t])=>n+" "+t).join("\n"), url:bgUrl(S.bibleRef), dia:S.dia}); return; } $("#verseBox").hidden = false; $("#verseText").focus(); return; }
+  if (a==="saveVerseOk"){ const tx = $("#verseText").value.trim(); if (!tx) return; await addRecurso({titulo:S.bibleRef, texto:tx, url:bgUrl(S.bibleRef), dia:S.dia}); return; }
+  if (a==="explainRef"){ S.askDraft = `Explícame ${S.bibleRef} en su contexto y cómo se relaciona con la lección de hoy.`; setTab("claude"); ask(); return; }
+  if (a==="addRes"){ const ti=$("#rTitle").value.trim(), tx=$("#rText").value.trim(), u=$("#rUrl").value.trim(); if (!ti && !tx && !u){ toast("Escribe al menos un título o un texto."); return; } await addRecurso({titulo:ti, texto:tx, url:/^https?:\/\//.test(u)?u:"", dia:S.dia}); return; }
+  if (a==="ask"){ ask(); return; }
+  if (a==="askComment"){ S.askDraft = "Prepárame un comentario breve (30 segundos) para aportar en la clase sobre la lección de hoy, en primera persona, con un texto bíblico."; renderPanel(); ask(); return; }
+  if (a==="saveAnswer"){ await addRecurso({titulo:"Respuesta de Claude: " + (S.lastQ||"").slice(0,80), texto:S.answer, url:"", dia:S.dia}); return; }
+  if (a==="dropQuote"){ S.askQuote = ""; renderPanel(); return; }
+  if (a==="clearAnswer"){ S.answer = ""; S.lastQ = ""; S.askDraft = ""; renderPanel(); setTimeout(()=>$("#askText")?.focus(), 60); return; }
+  if (a==="copyAnswer"){ try{ await navigator.clipboard.writeText(S.answer); toast("Copiado"); }catch(err){ const el=$("#answer"); const r=document.createRange(); r.selectNodeContents(el); const s=getSelection(); s.removeAllRanges(); s.addRange(r); toast("Texto seleccionado: cópialo"); } return; }
+});
+async function addRecurso(r){
+  if (!S.db){ toast("Abre la página en claude.ai para guardar."); return; }
+  try{ await W.add("recursos", {...r, lec:S.lec.id, t:Date.now()}); toast("Guardado en Recursos"); if (S.tab==="recursos") renderPanel(); }catch(err){ dbErr(err); }
+}
+document.addEventListener("change", async e => {
+  if (e.target.id !== "fileInG") return;
+  const f = e.target.files && e.target.files[0]; if (!f) return;
+  closeDrawer(); if (S.view !== "ahora"){ if (S.view !== "leyendo") setView("leyendo"); openPanel("recursos"); } else toast("Subiendo " + f.name + "…");
+  const st = $("#upStatus");
+  if (f.size > 20*1024*1024){ if (st) st.textContent = "El archivo pesa más de 20 MB."; return; }
+  if (!S.assets){ const msg = "No se pudo activar la subida de archivos. Cierra el cuaderno, vuelve a abrirlo y permite el acceso si te lo pide."; if (st) st.textContent = msg; toast("No se pudo subir el archivo"); e.target.value = ""; return; }
+  if (st) st.textContent = "Subiendo " + f.name + "…";
+  try{
+    const up = await S.assets.upload(f);
+    await W.add("recursos", {titulo:f.name, texto:"", url:"", dia:S.dia, asset:up.id, tipo:up.contentType || f.type, size:up.sizeBytes || f.size, lec:S.lec.id, t:Date.now(), abierto:Date.now()});
+    const st2 = $("#upStatus"); if (st2) st2.textContent = "Listo: " + f.name; toast("Archivo guardado en Recursos"); renderPanel();
+    if ((up.contentType||f.type) === "application/pdf" && S.canEdit !== false){ S.lastPdf = up.id; }
+  }catch(err){ const c = err && err.code; const stE = $("#upStatus"); if (stE) stE.textContent = c==="quota_exceeded" ? "Ya no hay espacio para más archivos." : c==="unsupported_type" || c==="invalid_request" ? "Ese tipo de archivo no se puede subir. Usa PDF, foto o texto." : "No se pudo subir. Inténtalo de nuevo."; }
+  e.target.value = "";
+});
+let noteT = null;
+document.addEventListener("input", e => {
+  if (e.target.id === "dayNote"){ S.nota = e.target.value; clearTimeout(noteT); $("#noteStatus").textContent = "Guardando…"; noteT = setTimeout(saveNote, 1200); }
+  if (e.target.id === "askText"){ S.askDraft = e.target.value; }
+  if (e.target.id === "buscaIn"){ S.busca = e.target.value; clearTimeout(S.bT); S.bT = setTimeout(() => { const pos = e.target.selectionStart; renderView(); const n = $("#buscaIn"); if (n){ n.focus(); n.setSelectionRange(pos,pos); } }, 250); }
+  if (e.target.id === "notaBusca"){ S.nbusca = e.target.value; clearTimeout(S.bT); S.bT = setTimeout(() => { const pos = e.target.selectionStart; renderView(); const n = $("#notaBusca"); if (n){ n.focus(); n.setSelectionRange(pos,pos); } }, 250); }
+  if (e.target.id === "crBusca"){ S.crBusca = e.target.value; clearTimeout(S.bT); S.bT = setTimeout(() => { const pos = e.target.selectionStart; renderView(); const n = $("#crBusca"); if (n){ n.focus(); n.setSelectionRange(pos,pos); } }, 250); }
+  if (e.target.id === "dIn"){ S.dPal = e.target.value; }
+  if (e.target.id === "ajFs"){ saveAjustesLive({fs:+e.target.value}); }
+  if (e.target.id === "ajLh"){ saveAjustesLive({lh:+e.target.value}); }
+  if (e.target.tagName === "TEXTAREA"){ const ta = e.target; ta.style.height = "auto"; ta.style.height = Math.max(ta.scrollHeight + 4, ta.offsetHeight) + "px"; }
+});
+function saveAjustesLive(patch){ const a = {...S.ajustes, ...patch}; applyAjustes(a); clearTimeout(ajT); ajT = setTimeout(async () => { if (S.db) try{ await W.set("ajustes/general", a); }catch(err){} }, 600); }
+async function saveNote(){ if (!S.db || !S.lec) return; try{ await W.set("notas/" + noteId(), {lec:S.lec.id, dia:S.dia, texto:S.nota, t:Date.now()}); const st=$("#noteStatus"); if (st) st.textContent = "Guardado"; }catch(err){ const st=$("#noteStatus"); if (st) st.textContent = "No se pudo guardar"; } }
+$("#btnMenu").addEventListener("click", openDrawer);
+$("#scrim").addEventListener("click", closeDrawer);
+
+/* ---------- Menú y vistas ---------- */
+function openDrawer(){ document.querySelectorAll(".ditem").forEach(b => b.setAttribute("aria-current", String(b.dataset.view===S.view))); $("#drawer").classList.add("open"); $("#scrim").hidden = false; }
+function closeDrawer(){ $("#drawer").classList.remove("open"); $("#scrim").hidden = true; }
+function saveScroll(){ if (S.view==="leyendo" && S.lec) store.set("cs_scroll_"+S.lec.id+"_"+S.dia, String(Math.round(window.scrollY))); }
+let scT = null; window.addEventListener("scroll", () => { clearTimeout(scT); scT = setTimeout(saveScroll, 300); }, {passive:true});
+function restoreScroll(){ const y = +store.get("cs_scroll_"+(S.lec&&S.lec.id)+"_"+S.dia) || 0; requestAnimationFrame(() => window.scrollTo({top:y})); }
+function setView(v){
+  closeDrawer(); $("#panel").classList.remove("open");
+  if (S.view==="leyendo") saveScroll();
+  S.view = v;
+  const reading = v === "leyendo";
+  $("#reader").hidden = !reading; $("#view").hidden = reading; $("#days").hidden = !reading; $("#dock").hidden = !reading;
+  renderLessonSelect();
+  if (reading){ renderDays(); renderReader(); restoreScroll(); } else { renderView(); window.scrollTo({top:0}); if (v==="buscar") setTimeout(()=>$("#buscaIn")?.focus(), 60); }
+}
+function goDay(i){ saveScroll(); S.dia = i; store.set("cs_dia_"+S.lec.id, String(i)); S.editMark=null; S.bibleRef=null; subscribeNote(); renderDays(); renderReader(); renderLessonSelect(); renderPanel(); window.scrollTo({top:0}); }
+function openLesson(id, dia, markId, blk){
+  touchLesson(id);
+  if (!S.lec || S.lec.id !== id){ selectLesson(id); }
+  if (dia != null){ S.dia = dia; store.set("cs_dia_"+id, String(dia)); subscribeNote(); }
+  setView("leyendo");
+  if (markId || blk){ window.scrollTo({top:0}); setTimeout(() => { const el = markId ? document.querySelector(`mark[data-id="${CSS.escape(markId)}"]`) : document.querySelector(`[data-b="${CSS.escape(blk)}"]`); if (el){ el.scrollIntoView({behavior:"smooth", block:"center"}); const p = el.closest(".blk") || el; p.classList.add("flash"); setTimeout(()=>p.classList.remove("flash"), 1700); } }, 120); }
+}
+function lessonLabel(l){ return isLib(l) ? libKind(l) + ": " + (l.titulo||"") : "Lección " + (l.numero||"?") + ": " + (l.titulo||""); }
+const THUMBS = {};
+async function thumbFor(assetId){
+  if (THUMBS[assetId]) return THUMBS[assetId];
+  const cached = store.get("cs_th_" + assetId); if (cached){ THUMBS[assetId] = cached; return cached; }
+  try{
+    const base = "pdfjs/";
+    await loadScript(base + "pdf.min.js"); await loadScript(base + "pdf.worker.min.js"); window.pdfjsLib.GlobalWorkerOptions.workerSrc = base + "pdf.worker.min.js";
+    const buf = await (await fetch("/_blob/" + assetId)).arrayBuffer();
+    const doc = await window.pdfjsLib.getDocument({data:new Uint8Array(buf), disableWorker:true, isEvalSupported:false}).promise;
+    const page = await doc.getPage(1); const vp0 = page.getViewport({scale:1}); const vp = page.getViewport({scale:220/vp0.width});
+    const c = document.createElement("canvas"); c.width = vp.width; c.height = vp.height; const ctx = c.getContext("2d"); ctx.fillStyle = "#fff"; ctx.fillRect(0,0,c.width,c.height);
+    await page.render({canvasContext:ctx, viewport:vp}).promise;
+    const url = c.toDataURL("image/jpeg", .7); THUMBS[assetId] = url; store.set("cs_th_" + assetId, url); return url;
+  }catch(_){ return null; }
+}
+function fmtSize(b){ if (!b) return ""; return b > 1048576 ? (b/1048576).toFixed(1) + " MB" : Math.max(1, Math.round(b/1024)) + " kB"; }
+function docCard(r){
+  const isImg = /^image\//.test(r.tipo||""); const isPdf = r.tipo === "application/pdf";
+  const pct = r.pags ? Math.round(100 * (r.pag||1) / r.pags) : (r.leido ? 100 : 0);
+  const cover = isImg ? `<img src="/_blob/${esc(r.asset)}" alt="">` : THUMBS[r.asset] ? `<img src="${THUMBS[r.asset]}" alt="">` : `<span class="thph" data-thumb="${esc(r.asset)}">${isPdf?"PDF":"DOC"}</span>`;
+  const kind = isPdf ? "PDF" : isImg ? "Imagen" : "Texto";
+  return `<div class="rcard"><button class="rcov" type="button" data-fileview="${esc(r.asset)}" data-fid="${esc(r.id)}" data-ftipo="${esc(r.tipo||"")}" data-ftit="${esc(r.titulo||"")}" aria-label="Abrir ${esc(r.titulo||"")}">${cover}</button>
+    <div class="rbody"><button class="rtit" type="button" data-fileview="${esc(r.asset)}" data-fid="${esc(r.id)}" data-ftipo="${esc(r.tipo||"")}" data-ftit="${esc(r.titulo||"")}">${esc((r.titulo||"Archivo").replace(/\.pdf$/i,""))}</button>
+    <div class="status">${kind}${r.size?", " + fmtSize(r.size):""}${r.pags?" · pág. " + (r.pag||1) + " de " + r.pags:""}</div>
+    <div class="prog"><i style="width:${pct}%"></i></div>
+    <div class="ricons"><button class="star" type="button" data-favdoc="${esc(r.id)}" aria-pressed="${!!r.fav}" aria-label="Favorito">${r.fav?"★":"☆"}</button><button class="star" type="button" data-leidodoc="${esc(r.id)}" aria-pressed="${!!r.leido}" aria-label="Leído" style="${r.leido?"color:var(--dot-verde)":""}">✓</button><button class="btn ghost dangerbtn" type="button" data-delres="${esc(r.id)}">Borrar</button></div></div></div>`;
+}
+function lessonRCard(l){
+  const e = est(l.id); const n = (e.leidos||[]).length, tot = l.dias.length;
+  const lib = isLib(l);
+  return `<div class="rcard"><button class="rcov lcov" type="button" data-openlec="${esc(l.id)}" aria-label="Abrir ${esc(lib ? l.titulo : "lección " + (l.numero||""))}"><span>${lib?libKind(l):"Lección"}</span><b>${lib?"📖":esc(l.numero||"?")}</b><small>${esc((l.titulo||"").slice(0,40))}</small></button>
+    <div class="rbody"><button class="rtit" type="button" data-openlec="${esc(l.id)}">${esc(l.titulo||"Lección")}</button>
+    <div class="status">${lib ? esc(l.autor||"Libro") + " · " + n + " de " + tot + " partes leídas" : "Lección " + esc(l.numero||"") + " · " + n + " de " + tot + " días leídos"}</div>
+    <div class="prog"><i style="width:${Math.round(100*n/tot)}%"></i></div>
+    <div class="ricons"><button class="star" type="button" data-favlec2="${esc(l.id)}" aria-pressed="${!!e.fav}" aria-label="Favorito">${e.fav?"★":"☆"}</button></div></div></div>`;
+}
+function ahoraItems(){
+  const items = S.lessons.map(l => ({k:"l", t: est(l.id).abierto || l.orden || 0, l}));
+  S.allRecursos.filter(r => r.asset && !r.borrado).forEach(r => items.push({k:"d", t: r.abierto || r.t || 0, r}));
+  return items.sort((a,b) => b.t - a.t);
+}
+function fillThumbs(){ document.querySelectorAll("[data-thumb]").forEach(async el => { const id = el.dataset.thumb; const url = await thumbFor(id); if (url && el.isConnected){ const img = document.createElement("img"); img.src = url; img.alt = ""; el.replaceWith(img); } }); }
+function lessonCard(l){
+  const e = est(l.id); const n = (e.leidos||[]).length, tot = l.dias.length; const pct = Math.round(100*n/tot);
+  const cur = S.lec && S.lec.id===l.id;
+  const lib = isLib(l);
+  return `<div class="lcard"><div class="cover"><span>${lib?libKind(l):"Lección"}</span><b>${lib?"📖":esc(l.numero||"?")}</b></div><div class="lbody"><h3>${esc(l.titulo||"")}</h3>
+    <div class="hint">${esc(lib ? (l.autor||"") : ((l.dias[0]&&l.dias[0].fecha)||""))}${cur?" · leyendo ahora":""}</div>
+    <div class="prog" aria-label="${n} de ${tot} leídos"><i style="width:${pct}%"></i></div><div class="status">${n} de ${tot} ${lib?"partes leídas":"días leídos"}</div>
+    <div class="row"><button class="btn pri" type="button" data-openlec="${esc(l.id)}">Abrir</button><button class="star" type="button" data-favlec="${esc(l.id)}" aria-pressed="${!!e.fav}" aria-label="Favorito">${e.fav?"★":"☆"}</button></div></div></div>`;
+}
+function hilite(text, q){ if (!q) return esc(text); const i = text.toLowerCase().indexOf(q.toLowerCase()); if (i<0) return esc(text); return esc(text.slice(0,i)) + "<em>" + esc(text.slice(i,i+q.length)) + "</em>" + esc(text.slice(i+q.length)); }
+function snippet(text, q){ const i = text.toLowerCase().indexOf(q.toLowerCase()); const a = Math.max(0, i-60), b = Math.min(text.length, i+q.length+90); return (a>0?"…":"") + text.slice(a,b) + (b<text.length?"…":""); }
+function markCard(m){
+  const l = lessonById(m.lec);
+  return `<button class="res" type="button" data-openlec="${esc(m.lec)}" data-dia="${m.dia}" data-mark="${esc(m.id)}"><span class="meta" style="display:flex;gap:8px;align-items:center;font-size:12px;color:var(--muted)"><span class="dot ${esc(m.c)}"></span>${esc(COLORS[m.c]||"")} · ${esc(l?(isLib(l)?l.titulo:"Lección "+(l.numero||"")):"")} · ${esc(l?diaLbl(l,m.dia):(DIAS[m.dia]||""))}</span><span class="q" style="font-family:var(--read)">«${esc(m.q)}»</span>${m.n?`<span>${esc(m.n)}</span>`:""}</button>`;
+}
+function renderView(){
+  const V = $("#view"); const v = S.view; let h = "";
+  if (v==="ahora"){
+    h += `<div class="row" style="justify-content:space-between;margin-bottom:12px"><h2 class="vtitle" style="margin:0">Leyendo ahora</h2><label class="btn pri" for="fileInG">📎 Agregar archivo</label></div>`;
+    const it = ahoraItems();
+    h += it.length ? `<div class="list">${it.map(x => x.k==="l" ? lessonRCard(x.l) : docCard(x.r)).join("")}</div>` : `<p class="hint">Aquí aparecen tus lecciones y los archivos que subas, con lo último que abriste primero.</p>`;
+    V.innerHTML = h; fillThumbs(); return;
+  }
+  if (v==="creencias"){
+    const C = S.creencias;
+    h += `<h2 class="vtitle">28 Creencias Fundamentales</h2>`;
+    if (!C){ h += `<p class="hint">${S.db ? "Cargando…" : "Abre Lámpara en claude.ai para ver las creencias."}</p>`; V.innerHTML = h; return; }
+    h += `<input type="text" id="crBusca" placeholder="Buscar: sábado, santuario, bautismo…" value="${esc(S.crBusca||"")}" style="margin-bottom:10px"><p class="hint" style="margin-bottom:12px">${esc(C.intro||"")}</p>`;
+    const q = (S.crBusca||"").trim().toLowerCase(); let count = 0;
+    for (const sec of C.secciones||[]){
+      const its = sec.items.filter(it => !q || (it.titulo+" "+it.texto+" "+it.refs).toLowerCase().includes(q) || String(it.n)===q);
+      if (!its.length) continue; count += its.length;
+      h += `<div class="sec" style="margin:14px 0 8px">${esc(sec.n)}. ${esc(sec.titulo)}</div><div class="list">` + its.map(it => `<details class="crd" ${q?"open":""}><summary><span class="crn">${it.n}</span><b>${esc(it.titulo)}</b></summary><p class="crt">${esc(it.texto)}</p><p class="crr"><span class="status">Referencias bíblicas:</span> ${renderBlockHTML(it.refs||"", [])}</p><div class="row"><button class="btn ghost" type="button" data-askcr="${it.n}">Preguntar a Claude</button></div></details>`).join("") + `</div>`;
+    }
+    if (!count) h += `<p class="hint">No encontré «${esc(q)}».</p>`;
+    h += `<p class="status" style="margin-top:14px">Fuente: ${esc(C.fuente||"")}</p>`;
+    V.innerHTML = h; return;
+  }
+  if (v==="lecciones"){
+    h += `<div class="row" style="justify-content:space-between;margin-bottom:12px"><h2 class="vtitle" style="margin:0">Mis lecciones</h2>${S.canEdit === false ? "" : `<button class="btn pri" type="button" data-act="import">+ Agregar lección</button>`}</div>`;
+    h += S.lessons.length ? `<div class="list">${S.lessons.map(lessonCard).join("")}</div>` : `<p class="hint">Todavía no hay lecciones. Toca «+ Agregar lección» o pídele a Claude que la cargue.</p>`;
+  } else if (v==="favoritos"){
+    h += `<h2 class="vtitle">Favoritos</h2>`;
+    const favL = S.lessons.filter(l => est(l.id).fav);
+    const favD = []; S.lessons.forEach(l => (est(l.id).favDias||[]).forEach(i => l.dias[i] && favD.push([l,i])));
+    if (!favL.length && !favD.length) h += `<p class="hint">Toca la estrella ☆ junto al título de un día, o en «Mis lecciones», para guardarlo aquí.</p>`;
+    if (favD.length) h += `<div class="sec" style="margin-bottom:8px">Días</div><div class="list">${favD.map(([l,i]) => `<button class="res" type="button" data-openlec="${esc(l.id)}" data-dia="${i}"><span class="status">★ ${esc(lessonLabel(l))}</span><b style="font-family:var(--read);font-size:16px">${esc(l.dias[i].fecha||"")}: ${esc(l.dias[i].titulo||"")}</b></button>`).join("")}</div>`;
+    if (favL.length) h += `<div class="sec" style="margin:14px 0 8px">Lecciones</div><div class="list">${favL.map(lessonCard).join("")}</div>`;
+    const favDocs = S.allRecursos.filter(r => r.asset && !r.borrado && r.fav);
+    if (favDocs.length) h += `<div class="sec" style="margin:14px 0 8px">Archivos</div><div class="list">${favDocs.map(docCard).join("")}</div>`;
+    if (!favL.length && !favD.length && favDocs.length) h = h.replace(/<p class="hint">Toca la estrella[^<]*<\/p>/, "");
+  } else if (v==="leidos"){
+    h += `<h2 class="vtitle">Leídos</h2>`;
+    h += S.lessons.length ? `<div class="list">${S.lessons.map(l => { const le = est(l.id).leidos||[]; return `<div class="setrow"><h3>${esc(lessonLabel(l))}</h3><div class="prog"><i style="width:${Math.round(100*le.length/l.dias.length)}%"></i></div><div class="chips">${l.dias.map((d,i)=>`<button class="chip" type="button" data-openlec="${esc(l.id)}" data-dia="${i}" aria-pressed="${le.includes(i)}">${le.includes(i)?"✓ ":""}${esc(diaLbl(l,i))}</button>`).join("")}</div><div class="status">${le.length===l.dias.length?(isLib(l)?"¡Libro completo!":"¡Lección completa!"):"Faltan "+(l.dias.length-le.length)+(isLib(l)?" partes":" días")}</div></div>`; }).join("")}</div>` : `<p class="hint">No hay lecciones todavía.</p>`;
+    const lDocs = S.allRecursos.filter(r => r.asset && !r.borrado && r.leido);
+    if (lDocs.length) h += `<div class="sec" style="margin:14px 0 8px">Archivos leídos</div><div class="list">${lDocs.map(docCard).join("")}</div>`;
+  } else if (v==="notas"){
+    h += `<h2 class="vtitle">Citas y notas</h2>`;
+    h += `<input type="text" id="notaBusca" placeholder="Buscar en mis notas y subrayados" value="${esc(S.nbusca||"")}" style="margin-bottom:10px">`;
+    h += `<div class="chips" style="margin-bottom:10px"><button class="chip" type="button" data-nfiltro="" aria-pressed="${!S.nfiltro}">Todos</button>${Object.keys(COLORS).map(c=>`<button class="chip" type="button" data-nfiltro="${c}" aria-pressed="${S.nfiltro===c}"><span class="dot ${c}"></span> ${esc(COLORS[c])}</button>`).join("")}<button class="chip" type="button" data-nfiltro="connota" aria-pressed="${S.nfiltro==="connota"}">Con respuesta</button></div>`;
+    const q = (S.nbusca||"").trim().toLowerCase();
+    const ms = S.allMarcas.filter(m => !m.borrado && (!S.nfiltro || (S.nfiltro==="connota" ? !!m.n : m.c===S.nfiltro)) && (!q || (m.q+" "+(m.n||"")).toLowerCase().includes(q)))
+      .sort((a,b) => { const la = lessonById(a.lec), lb = lessonById(b.lec); return ((lb&&lb.orden)||0)-((la&&la.orden)||0) || a.dia-b.dia || (a.b>b.b?1:a.b<b.b?-1:a.s-b.s); });
+    h += ms.length ? `<div class="list">${ms.map(markCard).join("")}</div>` : `<p class="hint">${q||S.nfiltro ? "No hay resultados con ese filtro." : "Aquí aparecerán todos tus subrayados y respuestas de todas las lecciones."}</p>`;
+  } else if (v==="buscar"){
+    h += `<h2 class="vtitle">Buscar</h2><input type="text" id="buscaIn" placeholder="Palabra, frase o texto bíblico (ej.: profeta, Isaías 8:20)" value="${esc(S.busca)}">`;
+    const q = S.busca.trim();
+    if (q.length >= 3){
+      const ql = q.toLowerCase(); const res = [];
+      for (const l of S.lessons) l.dias.forEach((d,i) => { if ((d.titulo||"").toLowerCase().includes(ql)) res.push({l,i,b:null,t:d.titulo}); blocksOf(d).forEach(b => { if ((b.x||"").toLowerCase().includes(ql)) res.push({l,i,b:b.key,t:b.x}); }); });
+      const ms = S.allMarcas.filter(m => !m.borrado && (m.q+" "+(m.n||"")).toLowerCase().includes(ql));
+      const rs = S.allRecursos.filter(r => !r.borrado && ((r.titulo||"")+" "+(r.texto||"")).toLowerCase().includes(ql));
+      h += `<p class="status" style="margin:10px 0">${res.length} en las lecciones · ${ms.length} en tus notas · ${rs.length} en recursos</p>`;
+      if (ms.length) h += `<div class="sec" style="margin-bottom:8px">En mis notas</div><div class="list" style="margin-bottom:14px">${ms.slice(0,30).map(markCard).join("")}</div>`;
+      if (res.length) h += `<div class="sec" style="margin-bottom:8px">En las lecciones</div><div class="list" style="margin-bottom:14px">${res.slice(0,60).map(r => `<button class="res" type="button" data-openlec="${esc(r.l.id)}" data-dia="${r.i}" data-blk="${esc(r.b||"")}"><span class="status">${esc((isLib(r.l)?r.l.titulo:"Lección "+(r.l.numero||""))+" · "+(r.l.dias[r.i].fecha||""))}</span><span style="font-family:var(--read)">${hilite(snippet(r.t,q),q)}</span></button>`).join("")}</div>`;
+      if (rs.length) h += `<div class="sec" style="margin-bottom:8px">En recursos</div><div class="list">${rs.slice(0,30).map(r => `<button class="res" type="button" data-openlec="${esc(r.lec)}" data-dia="${r.dia!=null?r.dia:""}"><b>${esc(r.titulo||"Recurso")}</b><span>${hilite(snippet(r.texto||"",q),q)}</span></button>`).join("")}</div>`;
+      if (!res.length && !ms.length && !rs.length) h += `<p class="hint">No encontré «${esc(q)}».</p>`;
+    } else h += `<p class="hint" style="margin-top:10px">Escribe al menos 3 letras.</p>`;
+  } else if (v==="diccionario"){
+    h += `<h2 class="vtitle">Diccionario</h2><p class="hint" style="margin-bottom:10px">Escribe una palabra o expresión de la lección o de la Biblia, o selecciónala en el texto y toca «Definir».</p>
+      <div class="row"><input type="text" id="dIn" placeholder="Ej.: expiación, remanente, profecía condicional" value="${esc(S.dPal||"")}" style="flex:1;min-width:0"><button class="btn pri" type="button" data-act="defineGo" ${S.dBusy||!S.sample?"disabled":""}>${S.dBusy?"Buscando…":"Definir"}</button></div>`;
+    if (!S.sample) h += `<p class="hint">El diccionario funciona al abrir la página en claude.ai.</p>`;
+    if (S.dRes) h += `<div class="answer" id="dRes" style="margin-top:12px">${esc(S.dRes)}</div>${S.dBusy?"":`<div class="row" style="margin-top:8px"><button class="btn" type="button" data-act="dSave">Guardar en Recursos</button></div>`}`;
+    if ((S.dHist||[]).length) h += `<div class="sec" style="margin:16px 0 8px">Buscadas recientemente</div><div class="chips">${S.dHist.map(w=>`<button class="chip" type="button" data-dword="${esc(w)}">${esc(w)}</button>`).join("")}</div>`;
+  } else if (v==="papelera"){
+    const ms = S.allMarcas.filter(m=>m.borrado), rs = S.allRecursos.filter(r=>r.borrado);
+    h += `<div class="row" style="justify-content:space-between;margin-bottom:12px"><h2 class="vtitle" style="margin:0">Papelera</h2>${ms.length+rs.length?`<button class="btn ghost dangerbtn" type="button" data-act="emptyTrash">Vaciar papelera</button>`:""}</div>`;
+    if (!ms.length && !rs.length) h += `<p class="hint">La papelera está vacía. Lo que quites aparecerá aquí para que puedas recuperarlo.</p>`;
+    h += `<div class="list">` + ms.map(m => `<div class="card"><div class="meta"><span class="dot ${esc(m.c)}"></span>Subrayado · ${esc(DIAS[m.dia]||"")}</div><div class="q">«${esc(m.q)}»</div>${m.n?`<div>${esc(m.n)}</div>`:""}<div class="row"><button class="btn" type="button" data-restore="marcas/${esc(m.id)}">Restaurar</button><button class="btn ghost dangerbtn" type="button" data-purge="marcas/${esc(m.id)}">Borrar para siempre</button></div></div>`).join("")
+      + rs.map(r => `<div class="card"><div class="meta">Recurso</div><div style="font-weight:700">${esc(r.titulo||"Sin título")}</div><div class="row"><button class="btn" type="button" data-restore="recursos/${esc(r.id)}">Restaurar</button><button class="btn ghost dangerbtn" type="button" data-purge="recursos/${esc(r.id)}">Borrar para siempre</button></div></div>`).join("") + `</div>`;
+  } else if (v==="ajustes"){
+    const A = S.ajustes;
+    h += `<h2 class="vtitle">Configuración</h2><div class="list">
+      <div class="setrow"><h3>Tamaño de letra</h3><input type="range" id="ajFs" min="14" max="26" step="0.5" value="${A.fs}"><p class="sample">«Amados, no crean a todo espíritu, sino prueben los espíritus si son de Dios».</p></div>
+      <div class="setrow"><h3>Espacio entre líneas</h3><input type="range" id="ajLh" min="1.4" max="2.2" step="0.05" value="${A.lh}"></div>
+      <div class="setrow"><h3>Tema</h3><div class="seg">${[["sistema","Automático"],["claro","Claro"],["oscuro","Oscuro"],["sepia","Sepia"]].map(([k,n])=>`<button class="chip" type="button" data-tema="${k}" aria-pressed="${A.tema===k}">${n}</button>`).join("")}</div></div>
+      <div class="setrow"><h3>Nombres de los colores</h3><p class="hint">Ejemplo: Pregunta, Respuesta, Idea principal, Para compartir.</p>${Object.keys(DEF_NOMBRES).map(c=>`<label class="f" style="flex-direction:row;align-items:center;gap:10px"><span class="dot ${c}" style="width:16px;height:16px"></span><input type="text" id="nom_${c}" value="${esc(A.nombres[c])}"></label>`).join("")}<div class="row"><button class="btn pri" type="button" data-act="saveNombres">Guardar nombres</button></div></div>
+      <div class="row"><button class="btn ghost" type="button" data-act="resetAj">Volver a los valores originales</button></div></div>`;
+  }
+  V.innerHTML = h; fillThumbs();
+}
+function applyAjustes(a){
+  S.ajustes = a; const root = document.documentElement;
+  root.style.setProperty("--fs", a.fs + "px"); root.style.setProperty("--lh", String(a.lh));
+  if (S.hostTheme === undefined) S.hostTheme = root.getAttribute("data-theme");
+  const map = {claro:"light", oscuro:"dark", sepia:"sepia"};
+  if (map[a.tema]) root.setAttribute("data-theme", map[a.tema]); else if (S.hostTheme) root.setAttribute("data-theme", S.hostTheme); else root.removeAttribute("data-theme");
+  for (const c of Object.keys(DEF_NOMBRES)) COLORS[c] = (a.nombres && a.nombres[c]) || DEF_NOMBRES[c];
+  document.querySelectorAll("#selbar .sw").forEach(b => { b.title = COLORS[b.dataset.color]; b.setAttribute("aria-label", "Subrayar: " + COLORS[b.dataset.color]); });
+  store.set("cs_aj", JSON.stringify(a));
+}
+let ajT = null;
+function saveAjustes(patch){
+  const a = {...S.ajustes, ...patch}; applyAjustes(a); if (S.view==="ajustes") renderView();
+  clearTimeout(ajT); ajT = setTimeout(async () => { if (S.db) try{ await W.set("ajustes/general", a); }catch(err){ dbErr(err); } }, 500);
+}
+try{ const c = JSON.parse(store.get("cs_aj")||"null"); if (c) applyAjustes({...DEF_AJ, ...c, nombres:{...DEF_NOMBRES, ...(c.nombres||{})}}); }catch(_){}
+
+/* ---------- Reglas para Claude ---------- */
+function creenciasCtx(){ const C = S.creencias; if (!C) return ""; return "LAS 28 CREENCIAS FUNDAMENTALES (documento del usuario):\n" + (C.secciones||[]).flatMap(x=>x.items).map(it => it.n + ". " + it.titulo + ": " + it.texto + " (" + it.refs + ")").join("\n"); }
+const REGLAS = `ORDEN OBLIGATORIO DE TODA RESPUESTA, EJEMPLO O RECOMENDACIÓN:
+1) Primero la Biblia: fundamenta con textos bíblicos [Biblia].
+2) Después los recursos de la iglesia, en este orden: la creencia fundamental que corresponda [Creencia N] (usa solo las 28 creencias listadas abajo), luego la lección [Lección], luego Elena G. de White [EGW] solo si la cita aparece en el texto de la lección.
+No inventes citas ni números de página. Si no puedes verificar algo, dilo.`;
+
+/* ---------- Diccionario ---------- */
+try{ S.dHist = JSON.parse(store.get("cs_dhist")||"[]"); }catch(_){ S.dHist = []; }
+async function defineWord(){
+  const w = (S.dPal||"").trim(); if (!w || !S.sample || S.dBusy){ if (S.view==="diccionario") renderView(); return; }
+  S.dBusy = true; S.dRes = ""; S.dWord = w; renderView();
+  const d = currentDay(); const ctx = d ? blocksOf(d).map(b=>b.x).join("\n").slice(0,6000) : "";
+  const prompt = `Eres un diccionario bíblico para el estudio de la Escuela Sabática adventista. Responde en español sencillo, máximo 120 palabras, texto plano sin markdown.
+Define la palabra o expresión: «${w}».
+Da: 1) qué significa en palabras sencillas; 2) su sentido en la Biblia con 1 o 2 referencias bíblicas; 3) si aparece en la lección de hoy, cómo se usa ahí. Sigue la comprensión adventista del séptimo día.
+${REGLAS}
+${creenciasCtx()}
+${ctx ? "TEXTO DE LA LECCIÓN DE HOY:\n" + ctx : ""}`;
+  try{ const r = await S.sample(prompt, {onText: ({text}) => { S.dRes = text; const el = $("#dRes"); if (el) el.textContent = text; else if (S.view==="diccionario") renderView(); }, cache:true}); S.dRes = r.text;
+    S.dHist = [w, ...(S.dHist||[]).filter(x => x.toLowerCase()!==w.toLowerCase())].slice(0,12); store.set("cs_dhist", JSON.stringify(S.dHist));
+  }catch(err){ S.dRes = err && err.code==="not_granted" ? "Para usar el diccionario, permite el acceso cuando la página lo pida." : "No se pudo obtener la definición. Inténtalo de nuevo."; }
+  S.dBusy = false; if (S.view==="diccionario") renderView();
+}
+
+/* ---------- Preguntar a Claude ---------- */
+const FOLLOW = {
+  mitad:["A la mitad","Resume tu respuesta anterior a la mitad de largo, conservando lo más importante y las referencias."],
+  corta:["Muy corta","Resume tu respuesta anterior en 2 o 3 oraciones sencillas."],
+  clara:["Más clara","Explica tu respuesta anterior con palabras más sencillas, como para alguien que apenas empieza a estudiar la Biblia."],
+  ejemplo:["Con un ejemplo","Explica tu respuesta anterior con un ejemplo de la vida diaria."],
+  clase:["Para la clase","Convierte tu respuesta anterior en un comentario breve (30 segundos) para decir en la clase, en primera persona."]
+};
+async function follow(kind){
+  if (!S.sample || S.asking || !S.lastPrompt || !S.answer) return;
+  const prev = S.answer, label = FOLLOW[kind][0];
+  S.asking = true; S.lastQ = (S.baseQ||S.lastQ) + " · " + label; renderPanel();
+  try{
+    const r = await S.sample([{role:"user",content:S.lastPrompt},{role:"assistant",content:prev},{role:"user",content:FOLLOW[kind][1] + " Mantén el orden: primero [Biblia], después [Creencia N], [Lección] y [EGW]. Responde solo con el nuevo texto."}], {onText: ({text}) => { S.answer = text; const el = $("#answer"); if (el) el.textContent = text; }, cache:false});
+    S.answer = r.text;
+  }catch(err){ S.answer = prev; toast("No se pudo cambiar la respuesta. Inténtalo de nuevo."); }
+  S.asking = false; if (S.tab==="claude") renderPanel();
+}
+async function ask(){
+  if (!S.sample || S.asking) return;
+  const quote = S.askQuote || "";
+  let q = (S.askDraft||"").trim();
+  if (!q && quote) q = "¿Qué significa esta frase y cómo la puedo explicar?";
+  if (!q){ toast("Escribe tu pregunta."); return; }
+  const d = currentDay();
+  const ctx = blocksOf(d).map(b => (b.t==="egw"?"[Comentario EGW citado en la lección] ":"") + b.x).join("\n\n");
+  const myNotes = S.marcas.filter(m=>m.dia===S.dia && m.n).map(m=>`- «${m.q}»: ${m.n}`).join("\n");
+  const prompt = `Eres un asistente de estudio de la Escuela Sabática adventista. Responde en español, con lenguaje sencillo y ejemplos de la vida diaria, breve (máximo unas 180 palabras).
+Usa la Biblia como fuente principal y presenta las ideas de acuerdo con la teología adventista del séptimo día.
+${REGLAS}
+Etiqueta cada idea: [Biblia], [Creencia N], [Lección] o [EGW].
+Responde en texto plano, sin tablas ni markdown pesado.
+
+${isLib(S.lec) ? "LIBRO: " + S.lec.titulo + (S.lec.autor ? ", de " + S.lec.autor : "") + " (usa [Libro] en lugar de [Lección] al citarlo)" : "LECCIÓN: " + S.lec.titulo + " (Lección " + (S.lec.numero||"") + ")"}
+${isLib(S.lec) ? "SECCIÓN" : "DÍA"}: ${d.fecha} — ${d.titulo}
+TEXTO DEL DÍA:
+${ctx}
+${myNotes ? "\nNOTAS DEL ESTUDIANTE:\n" + myNotes : ""}
+
+${creenciasCtx()}
+
+${quote ? "FRASE SELECCIONADA DE LA LECCIÓN: «" + quote + "»\n" : ""}PREGUNTA: ${q}`;
+  S.asking = true; S.answer = ""; S.lastQ = (quote ? "«" + quote + "» — " : "") + q; S.baseQ = S.lastQ; S.lastPrompt = prompt; S.askDraft = ""; S.askQuote = ""; renderPanel();
+  try{
+    const r = await S.sample(prompt, {onText: ({text}) => { S.answer = text; const el = $("#answer"); if (el) el.textContent = text; else if (S.tab==="claude") renderPanel(); }, cache:false});
+    S.answer = r.text;
+  }catch(err){
+    S.answer = err && err.code==="not_granted" ? "Para preguntar a Claude, permite el acceso cuando la página lo pida." : err && err.code==="rate_limited" ? "Demasiadas preguntas seguidas. Espera un momento y vuelve a intentarlo." : "No se pudo obtener respuesta. Inténtalo de nuevo.";
+  }
+  S.asking = false; if (S.tab==="claude") renderPanel();
+}
+
+/* ---------- Visor de archivos ---------- */
+let fvDoc = null, fvGen = 0;
+let fvDocId = null, fvPagT = null;
+function touchLesson(id){ const cur = est(id); S.estado[id] = {...cur, abierto:Date.now()}; W.set("estado/" + id, {leidos:cur.leidos||[], favDias:cur.favDias||[], fav:!!cur.fav, abierto:Date.now(), t:Date.now()}).catch(()=>{}); }
+function trackPage(){
+  if (!fvDocId || !fvDoc) return; const B = $("#fvBody"); const cs = [...B.querySelectorAll(".pghoja")]; if (!cs.length) return;
+  let pg = 1; for (let i=0;i<cs.length;i++){ if (cs[i].offsetTop - B.offsetTop <= B.scrollTop + B.clientHeight/3) pg = i+1; }
+  S.fvPg = pg; $("#fvZoomLbl").textContent = "Hoja " + pg + "/" + fvDoc.numPages + " · " + Math.round((S.fvZoom||1)*100) + "%";
+  clearTimeout(fvPagT); const id = fvDocId, n = fvDoc.numPages;
+  fvPagT = setTimeout(() => { W.update("recursos/" + id, {pag:pg, pags:n, abierto:Date.now()}).catch(()=>{}); }, 800);
+}
+async function openFile(id, tipo, titulo, docId){
+  fvDocId = docId || (S.allRecursos.find(r => r.asset===id)||{}).id || null; S.fvFile = {id, tipo, titulo};
+  if (fvDocId) W.update("recursos/" + fvDocId, {abierto:Date.now()}).catch(()=>{});
+  const V = $("#fileview"); V.hidden = false; document.body.style.overflow = "hidden";
+  $("#fvTitle").textContent = titulo || "Archivo"; const B = $("#fvBody"); B.innerHTML = `<p class="hint" style="padding:16px">Abriendo…</p>`;
+  $("#fvTools").hidden = tipo !== "application/pdf";
+  try{
+    const resp = await fetch("/_blob/" + id); if (!resp.ok) throw new Error("http");
+    if (tipo === "application/pdf"){
+      const base = "pdfjs/";
+      await loadScript(base + "pdf.min.js"); await loadScript(base + "pdf.worker.min.js");
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = base + "pdf.worker.min.js";
+      fvDoc = await window.pdfjsLib.getDocument({data:new Uint8Array(await resp.arrayBuffer()), disableWorker:true, isEvalSupported:false}).promise;
+      S.fvZoom = 1; const rd = S.allRecursos.find(r => r.id===fvDocId); S.fvResume = true; await renderPdfPages(rd && rd.pag);
+    } else if (/^image\//.test(tipo)){
+      const url = URL.createObjectURL(await resp.blob()); B.innerHTML = `<img src="${url}" alt="" style="width:100%;display:block">`;
+    } else {
+      B.innerHTML = `<pre style="white-space:pre-wrap;padding:16px;font-family:var(--read);font-size:16px;line-height:1.6;margin:0">${esc(await resp.text())}</pre>`;
+    }
+  }catch(err){ B.innerHTML = `<p class="hint" style="padding:16px">No se pudo abrir el archivo. Revisa tu conexión e inténtalo de nuevo.</p>`; }
+}
+async function renderPdfPages(goto){
+  if (!fvDoc) return; const gen = ++fvGen; const B = $("#fvBody"); B.innerHTML = "";
+  if (!goto){ const cs0 = [...B.querySelectorAll("canvas")]; }
+  const w = Math.min(B.clientWidth || window.innerWidth, 900) * (S.fvZoom||1);
+  $("#fvZoomLbl").textContent = Math.round((S.fvZoom||1)*100) + "%";
+  for (let i=1; i<=fvDoc.numPages; i++){
+    if (gen !== fvGen) return;
+    const page = await fvDoc.getPage(i); const vp0 = page.getViewport({scale:1}); const scale = w / vp0.width; const dpr = Math.min(window.devicePixelRatio||1, 2);
+    const vp = page.getViewport({scale: scale*dpr}); const c = document.createElement("canvas");
+    c.width = vp.width; c.height = vp.height; c.style.width = (vp.width/dpr) + "px"; c.style.height = (vp.height/dpr) + "px"; c.style.display = "block"; c.style.margin = "0 auto 10px"; c.style.background = "#fff";
+    const hoja = document.createElement("div"); hoja.className = "pghoja"; hoja.textContent = "Hoja " + i + " de " + fvDoc.numPages; B.appendChild(hoja);
+    const wrap = document.createElement("div"); wrap.className = "pgwrap"; wrap.style.width = c.style.width; wrap.style.height = c.style.height; c.style.margin = "0";
+    wrap.appendChild(c); B.appendChild(wrap); await page.render({canvasContext:c.getContext("2d"), viewport:vp}).promise;
+    try{ addPdfLinks(wrap, await page.getAnnotations(), page.getViewport({scale})); }catch(_){}
+    try{
+      const tc = await page.getTextContent(); const txt = tc.items.map(it => it.str).join(" ").replace(/\s+/g," ");
+      const seen = new Set(); const refs = findRefs(txt).map(r => r.ref).filter(r => !seen.has(r) && seen.add(r));
+      if (refs.length && gen === fvGen){ const d = document.createElement("div"); d.className = "pgrefs"; d.innerHTML = `<span class="status">Textos de esta página:</span>` + refs.map(r => `<button class="chip" type="button" data-vref="${esc(r)}">📖 ${esc(r)}</button>`).join(""); B.appendChild(d); }
+    }catch(_){}
+    if (goto && i === goto && goto > 1){ B.scrollTop = hoja.offsetTop - B.offsetTop - 4; S.fvGotoEl = hoja; if (S.fvResume){ toast("Sigues en la hoja " + goto + " de " + fvDoc.numPages); S.fvResume = false; } }
+  }
+  if (goto > 1 && S.fvGotoEl && gen === fvGen){ const B2 = $("#fvBody"); B2.scrollTop += S.fvGotoEl.getBoundingClientRect().top - B2.getBoundingClientRect().top - 4; } S.fvGotoEl = null;
+  trackPage();
+}
+function addPdfLinks(wrap, anns, vp){
+  for (const a of anns){
+    if (a.subtype !== "Link" || !a.url) continue;
+    const [x1,y1,x2,y2] = vp.convertToViewportRectangle(a.rect);
+    const el = document.createElement("a"); el.className = "pglink";
+    el.style.left = Math.min(x1,x2)+"px"; el.style.top = Math.min(y1,y2)+"px"; el.style.width = Math.abs(x2-x1)+"px"; el.style.height = Math.abs(y2-y1)+"px";
+    let ref = null; try{ const u = new URL(a.url); if (/biblegateway\.com$/.test(u.hostname)) ref = (u.searchParams.get("search")||"").split(/[,;]/)[0].trim(); }catch(_){}
+    if (ref){ el.href = "#"; el.dataset.vref = ref; el.setAttribute("aria-label", "Abrir " + ref); }
+    else { el.href = a.url; el.target = "_blank"; el.rel = "noopener"; }
+    wrap.appendChild(el);
+  }
+}
+async function openVerse(ref){
+  S.vsRef = ref; const V = $("#versesheet"); V.hidden = false; $("#vsTitle").textContent = ref; $("#vsLink").href = bgUrl(ref);
+  const B = $("#vsBody"); B.innerHTML = `<p class="hint">Cargando el texto…</p>`;
+  try{ await loadBible(); const vs = versesOf(ref); B.innerHTML = vs && vs.length ? `<div class="verses">${vs.map(([n,x])=>`<p><sup>${n}</sup> ${esc(x)}</p>`).join("")}</div><div class="status">Reina-Valera 1909</div>` : `<p class="hint">No encontré este texto. Ábrelo en Reina-Valera 1960.</p>`; }
+  catch(_){ B.innerHTML = `<p class="hint">No se pudo cargar el texto. Revisa tu conexión.</p>`; }
+}
+document.addEventListener("scroll", e => { if (e.target && e.target.id === "fvBody") trackPage(); }, true);
+/* ---------- Compartir (WhatsApp y otras apps) ---------- */
+function extFor(tipo){ return tipo === "application/pdf" ? ".pdf" : tipo === "text/plain" ? ".txt" : /^image\//.test(tipo||"") ? "." + (tipo.split("/")[1]||"jpg").replace("jpeg","jpg") : ""; }
+async function shareFile(){
+  const f = S.fvFile; if (!f){ return; }
+  let blob; try{ const r = await fetch("/_blob/" + f.id); if (!r.ok) throw 0; blob = await r.blob(); }catch(_){ toast("No se pudo leer el archivo."); return; }
+  const ext = extFor(f.tipo); let name = (f.titulo || "Documento").replace(/[\\/:*?"<>|]+/g, " ").trim(); if (ext && !name.toLowerCase().endsWith(ext)) name += ext;
+  const file = new File([blob], name, {type: f.tipo || blob.type});
+  try{ if (navigator.canShare && navigator.canShare({files:[file]})){ await navigator.share({files:[file], title:f.titulo || name}); return; } }catch(err){ if (err && err.name === "AbortError") return; }
+  if (S.downloads){ try{ await S.downloads.save({filename:name, data:blob}); toast("Guardado. Compártelo desde WhatsApp → Adjuntar → Documento."); }catch(err){ if (!(err && err.code==="declined")) toast("No se pudo compartir aquí. Ábrelo en la app del ícono azul."); } return; }
+  toast("Este teléfono no permite compartir desde aquí.");
+}
+async function shareVerse(){
+  const ref = S.vsRef; const vs = versesOf(ref) || [];
+  const text = ref + " (RV 1909)\n" + vs.map(([n,x]) => n + " " + x).join("\n");
+  try{ if (navigator.share){ await navigator.share({text}); return; } }catch(err){ if (err && err.name === "AbortError") return; }
+  const a = document.createElement("a"); a.href = "https://wa.me/?text=" + encodeURIComponent(text); a.target = "_blank"; a.rel = "noopener"; document.body.appendChild(a); a.click(); a.remove();
+}
+let rotT = null, lastW = window.innerWidth;
+window.addEventListener("resize", () => { clearTimeout(rotT); rotT = setTimeout(() => { const w = window.innerWidth; if (Math.abs(w - lastW) < 40) return; lastW = w; if (!$("#fileview").hidden && fvDoc) renderPdfPages(S.fvPg || 1); }, 250); });
+function closeFile(){ $("#fileview").hidden = true; document.body.style.overflow = ""; fvGen++; fvDoc = null; $("#fvBody").innerHTML = ""; }
+
+/* ---------- Importar lección ---------- */
+const RX_DAY = /^(?:Lecci[oó]n\s+\d+\s*\|\s*)?(S[aá]bado|Domingo|Lunes|Martes|Mi[eé]rcoles|Jueves|Viernes)\s+(\d{1,2})(?:\.?\s*[°º])?\s+de\s+([a-záéíóú]+)(?:\s*\|\s*Lecci[oó]n\s+\d+)?\s*$/i;
+const DAYNAME = s => DIAS.find(d => d.normalize("NFD").replace(/\p{M}/gu,"").toLowerCase() === s.normalize("NFD").replace(/\p{M}/gu,"").toLowerCase()) || s;
+const isUpper = l => /\p{L}/u.test(l) && l === l.toLocaleUpperCase("es") && l.length < 80;
+function cleanLines(text){
+  return text.replace(/\r/g,"").split("\n").map(l => l.replace(/\s+/g," ").trim())
+    .filter(l => !/\.indd\b|^SAQ_|^\d{1,3}$|^\d{1,2}\/\d{1,2}\/\d{2,4}/.test(l));
+}
+function toParagraphs(lines){
+  const paras = []; let cur = "";
+  const flush = () => { if (cur.trim()) paras.push(cur.trim()); cur = ""; };
+  for (let i=0;i<lines.length;i++){
+    const l = lines[i];
+    if (!l){ if (!/^\S{1,2}$/.test(cur)) flush(); continue; }
+    if (/^\S{1,2}$/.test(cur) && /\p{Lu}$/u.test(cur)) { cur = cur + l; continue; }
+    if (cur && /-$/.test(cur) && /^[a-záéíóúñ]/.test(l)) cur = cur.slice(0,-1) + l;
+    else cur = cur ? cur + " " + l : l;
+    const next = lines[i+1] || "";
+    if (/[.?!»”)]$/.test(l) && (l.length < 60 || /^(Lee|PARA|LEE)\b/.test(next))) flush();
+  }
+  flush();
+  return paras;
+}
+function classify(p){
+  if (/^LEE PARA EL ESTUDIO DE ESTA SEMANA:?/i.test(p)) return {t:"lee", x:p.replace(/^LEE PARA EL ESTUDIO DE ESTA SEMANA:?\s*/i,"")};
+  if (/^PARA MEMORIZAR:?/i.test(p)) return {t:"mem", x:p.replace(/^PARA MEMORIZAR:?\s*/i,"")};
+  if (/^(Lee|Compara|Enumera)\b/.test(p) || (/\?$/.test(p) && p.length < 420)) return {t:"q", x:p};
+  if (/^Estudia esta semana/i.test(p)) return {t:"nota", x:p};
+  return {t:"p", x:p};
+}
+function parseLesson(raw){
+  const lines = cleanLines(raw);
+  let numero = "", titulo = "";
+  const hm = raw.match(/Lecci[oó]n\s+(\d+)\s*:/i); if (hm) numero = hm[1];
+  const idx = []; lines.forEach((l,i) => { if (RX_DAY.test(l)) idx.push(i); });
+  if (!idx.length) return {numero, titulo, dias:[]};
+  const pre = lines.slice(0, idx[0]).filter(l => isUpper(l) && !/^LEE |^PARA /.test(l));
+  titulo = pre.join(" ").replace(/\s+/g," ").trim();
+  const dias = idx.map((start,k) => {
+    const m = lines[start].match(RX_DAY);
+    let body = lines.slice(start+1, idx[k+1] ?? lines.length);
+    if (k===0){ const tail = lines.slice(0, start); const lpos = tail.findIndex(l => /^LEE PARA/i.test(l)); if (lpos>=0) body = tail.slice(lpos).concat(body); }
+    let t = []; if (k>0){ while (body.length && (isUpper(body[0]) || !body[0]) && !/^LEE |^PARA /.test(body[0])){ if (body[0]) t.push(body[0]); body.shift(); } }
+    const next = idx[k+1] != null ? lines.slice(idx[k+1]-4, idx[k+1]) : [];
+    if (next.length){ let cut = body.length; for (let j=body.length-1;j>=0 && body.length-j<=4;j--){ if (isUpper(body[j]) && !/^LEE |^PARA /.test(body[j])) cut = j; else break; } body = body.slice(0,cut); }
+    return {fecha: DAYNAME(m[1]) + " " + m[2] + " de " + m[3].toLowerCase(), titulo: k===0 ? titulo : t.join(" ").replace(/\s+/g," "), bloques: toParagraphs(body).map(classify), egw: []};
+  });
+  dias.forEach(d => d.titulo = d.titulo ? d.titulo.charAt(0) + d.titulo.slice(1).toLocaleLowerCase("es") : "");
+  if (titulo) titulo = titulo.charAt(0) + titulo.slice(1).toLocaleLowerCase("es");
+  return {numero, titulo, dias};
+}
+function loadScript(src){ return new Promise((res, rej) => { if (document.querySelector(`script[src="${src}"]`)) return res(); const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => rej(new Error("load")); document.head.appendChild(s); }); }
+async function pdfText(file){
+  const data = file instanceof ArrayBuffer ? new Uint8Array(file) : new Uint8Array(await file.arrayBuffer());
+  const base = "pdfjs/";
+  await loadScript(base + "pdf.min.js"); await loadScript(base + "pdf.worker.min.js");
+  const lib = window.pdfjsLib; lib.GlobalWorkerOptions.workerSrc = base + "pdf.worker.min.js";
+  const pdf = await lib.getDocument({data, disableWorker:true, isEvalSupported:false}).promise;
+  let out = "";
+  for (let p=1;p<=pdf.numPages;p++){
+    const tc = await (await pdf.getPage(p)).getTextContent();
+    let line = "";
+    for (const it of tc.items){ line += it.str; if (it.hasEOL){ out += line + "\n"; line = ""; } }
+    out += line + "\n\n";
+  }
+  return out;
+}
+let parsed = null;
+function openImport(){
+  if (S.canEdit === false){ toast("Solo el dueño del cuaderno puede agregar lecciones."); return; }
+  parsed = null;
+  $("#modalbox").innerHTML = `<h2>Agregar lección</h2>
+    <p class="hint">Sube el PDF de la Guía de Estudio de la Biblia o pega el texto de la lección. El cuaderno separa los días automáticamente.</p>
+    <label class="f">PDF de la lección<input type="file" id="pdfIn" accept="application/pdf"></label>
+    <label class="f">O pega el texto<textarea id="pasteIn" placeholder="Pega aquí el texto de la lección, desde «Lección …» hasta el viernes"></textarea></label>
+    <div class="row"><button class="btn" type="button" id="btnParse">Revisar</button><span class="status" id="impStatus"></span></div>
+    <div id="impPrev"></div>
+    <div class="row" style="justify-content:flex-end"><button class="btn ghost" type="button" id="btnCancel">Cancelar</button></div>`;
+  $("#modal").hidden = false;
+  $("#btnCancel").onclick = () => $("#modal").hidden = true;
+  $("#pdfIn").onchange = async e => { const f = e.target.files[0]; if (!f) return; $("#impStatus").textContent = "Leyendo el PDF…"; try{ $("#pasteIn").value = await pdfText(f); $("#impStatus").textContent = ""; doParse(); }catch(err){ $("#impStatus").textContent = "No se pudo leer el PDF. Prueba pegando el texto."; } };
+  $("#btnParse").onclick = doParse;
+}
+function doParse(){
+  parsed = parseLesson($("#pasteIn").value || "");
+  const P = $("#impPrev");
+  if (!parsed.dias.length){ P.innerHTML = `<p class="hint">No encontré los días de la semana. El texto debe incluir líneas como «Sábado 21 de noviembre» o «Domingo 22 de noviembre».</p>`; return; }
+  P.innerHTML = `<div class="row" style="align-items:flex-end"><label class="f" style="width:110px">Número<input type="number" id="impNum" value="${esc(parsed.numero)}" min="1" max="14"></label><label class="f" style="flex:1;min-width:180px">Título<input type="text" id="impTit" value="${esc(parsed.titulo)}"></label></div>
+    <ul class="preview">${parsed.dias.map(d=>`<li><b>${esc(d.fecha)}</b>: ${esc(d.titulo||"(sin título)")} · ${d.bloques.length} párrafos</li>`).join("")}</ul>
+    <div class="row"><button class="btn pri" type="button" id="btnSaveLec">Guardar lección</button></div>`;
+  $("#btnSaveLec").onclick = saveLesson;
+}
+async function saveLesson(){
+  if (!S.db){ toast("Abre la página en claude.ai para guardar."); return; }
+  const num = String($("#impNum").value||"").trim(); const tit = $("#impTit").value.trim();
+  const slug = (tit||"leccion").normalize("NFD").replace(/\p{M}/gu,"").toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"").slice(0,40);
+  const id = "L" + (num.padStart(2,"0")||"00") + "-" + slug + "-" + Date.now().toString(36);
+  try{
+    await W.set("lecciones/" + id, {numero:num, titulo:tit, dias:parsed.dias, orden:Date.now(), fuente:"importada"});
+    $("#modal").hidden = true; store.set("cs_lec", id); S.lec = null; S.view = "leyendo"; setView("leyendo"); toast("Lección guardada");
+  }catch(err){ dbErr(err); }
+}
+
+boot();
+})();
+</script>
+
+<script>/* Lámpara sin Internet: paquete y envío de cambios */
+(() => {
+const $ = s => document.querySelector(s);
+function el(h){ const d = document.createElement("div"); d.innerHTML = h.trim(); return d.firstChild; }
+function msg(t){ const e = document.createElement("div"); e.className = "toast"; e.textContent = t; document.body.appendChild(e); setTimeout(() => e.remove(), 2600); }
+const css = document.createElement("style");
+css.textContent = `.offwel{position:fixed;inset:0;z-index:200;background:var(--bg,#F3F5F8);display:flex;align-items:center;justify-content:center;padding:24px}
+.offwel .box{max-width:440px;font-family:var(--ui,system-ui);line-height:1.5}
+.offwel h1{font-family:var(--read,serif);font-size:26px;margin:0 0 10px}
+.offwel ol{padding-left:20px}.offwel li{margin:6px 0}
+.offbtn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:48px;padding:0 18px;border-radius:12px;background:var(--accent,#23508E);color:#fff;font-weight:700;font-size:16px;cursor:pointer;border:0}
+#dOffPack,#dCambios,[data-open="claude"]{display:none!important}
+.offinfo{font-size:13px;color:var(--muted,#666);padding:6px 16px 10px}`;
+document.head.appendChild(css);
+const fileIn = el(`<input type="file" id="pkgIn" accept=".json,application/json" hidden>`); document.body.appendChild(fileIn);
+async function onFile(f){
+  if (!f) return; const st = $("#offStatus"); const say = t => { if (st) st.textContent = t; else msg(t); };
+  say("Cargando el paquete…");
+  try{ const ok = await LamparaLocal.cargarPaquete(f, say); if (ok){ say("¡Listo! Abriendo…"); setTimeout(() => location.reload(), 400); } else say(""); }
+  catch(err){ say((err && err.message) || "No se pudo cargar el paquete."); }
+  fileIn.value = "";
+}
+fileIn.addEventListener("change", () => onFile(fileIn.files && fileIn.files[0]));
+async function enviar(){
+  const p = await LamparaLocal.exportarCambios();
+  if (!p){ msg("No tienes cambios nuevos por enviar."); return; }
+  const blob = new Blob([JSON.stringify(p)], {type:"application/json"});
+  const name = "lampara-cambios-" + new Date().toISOString().slice(0,10) + ".json";
+  const f = new File([blob], name, {type:"application/json"});
+  if (navigator.canShare && navigator.canShare({files:[f]})){ try{ await navigator.share({files:[f], title:"Cambios de Lámpara"}); }catch(_){ } }
+  else { const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000); }
+  if (confirm("¿Ya guardaste el archivo de cambios? Toca Aceptar para marcarlos como enviados (ábrelo después en Lámpara con Internet: Menú → Recibir cambios del celular).")){ await LamparaLocal.limpiarCambios(); msg("Cambios marcados como enviados"); render(); }
+}
+async function render(){
+  const info = await LamparaLocal.info();
+  const d = $("#drawer"); if (!d) return;
+  let box = $("#offbox");
+  if (!box){ box = el(`<div id="offbox"><div class="dsep"></div>
+    <label class="ditem" for="pkgIn"><span aria-hidden="true">📦</span> Cargar paquete nuevo</label>
+    <button class="ditem" type="button" id="offSend"><span aria-hidden="true">📤</span> Enviar mis cambios a Lámpara</button>
+    <div class="offinfo" id="offInfo"></div></div>`); d.appendChild(box); $("#offSend").addEventListener("click", enviar); }
+  const p = info.paquete;
+  $("#offInfo").textContent = p ? "Paquete del " + new Date(p.creado).toLocaleDateString("es-MX", {day:"numeric", month:"long"}) + " · " + p.archivos + " archivos · " + (info.pendientes ? info.pendientes + " cambios sin enviar" : "sin cambios pendientes") : "";
+  if (!p && !$(".offwel")){
+    document.body.appendChild(el(`<div class="offwel"><div class="box"><h1>Lámpara sin Internet</h1>
+      <p>Para usarla en la sierra, primero cárgale tu paquete:</p>
+      <ol><li>Con Internet, abre Lámpara en claude.ai.</li><li>Menú ☰ → <b>Preparar Lámpara sin Internet</b>. Se descarga un archivo.</li><li>Regresa aquí y toca el botón.</li></ol>
+      <p><label class="offbtn" for="pkgIn">📦 Cargar paquete</label></p><p id="offStatus" style="color:var(--muted,#666)"></p></div></div>`));
+  }
+}
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+window.addEventListener("load", () => setTimeout(render, 300));
+})();
+</script></body></html>
