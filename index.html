@@ -18,7 +18,6 @@ let importing = false;
 async function put(path, val, op){
   if (val === undefined){ DOCS.delete(path); await tx("docs", "readwrite", s => s.delete(path)); }
   else { DOCS.set(path, val); await tx("docs", "readwrite", s => s.put(val, path)); }
-  if (!importing) await tx("cambios", "readwrite", s => s.add({op, path, data: op === "del" ? null : val, t: Date.now()}));
   notify(path);
 }
 function rid(){ return Array.from(crypto.getRandomValues(new Uint8Array(12)), b => "abcdefghijklmnopqrstuvwxyz0123456789"[b % 36]).join(""); }
@@ -41,7 +40,7 @@ async function meta(k, v){ if (v === undefined) return new Promise((res) => { co
 async function blobPut(id, blob, tipo){ const c = await caches.open(BLOBS); await c.put(new Request(location.origin + "/_blob/" + id), new Response(blob, {headers:{"Content-Type": tipo || blob.type || "application/octet-stream"}})); }
 async function blobGet(id){ const c = await caches.open(BLOBS); const r = await c.match(location.origin + "/_blob/" + id); return r ? r.blob() : null; }
 const assets = {
-  upload: async (blob) => { const id = rid() + rid(); const tipo = blob.type || "application/octet-stream"; await blobPut(id, blob, tipo); if (!importing) await tx("cambios","readwrite", s => s.add({op:"asset", id, tipo, t:Date.now()})); return {id, url:"/_blob/" + id, sizeBytes: blob.size, contentType: tipo}; },
+  upload: async (blob) => { const id = rid() + rid(); const tipo = blob.type || "application/octet-stream"; await blobPut(id, blob, tipo); return {id, url:"/_blob/" + id, sizeBytes: blob.size, contentType: tipo}; },
   delete: async (id) => { const c = await caches.open(BLOBS); await c.delete(location.origin + "/_blob/" + id); },
   list: async () => ({assets:[], usage:{}})
 };
@@ -56,8 +55,7 @@ async function cargarPaquete(file, onProg){
   await init();
   const p = JSON.parse(await file.text());
   if (!p || p.app !== "lampara" || !p.docs) throw new Error("Ese archivo no es un paquete de Lámpara.");
-  const pend = await all("cambios");
-  if (pend.length && !confirm("Tienes " + pend.length + " cambios hechos aquí que todavía no mandas a Lámpara. Si cargas el paquete nuevo se reemplazan. ¿Continuar?")) return false;
+  if (DOCS.size && !confirm("Esto reemplaza lo que tienes ahora en la app (subrayados, notas y archivos) por lo que trae este archivo. ¿Continuar?")) return false;
   importing = true;
   try{
     const ids = Object.keys(p.assets || {}); let n = 0;
@@ -67,7 +65,7 @@ async function cargarPaquete(file, onProg){
     await tx("docs", "readwrite", s => { for (const k of keys) s.put(p.docs[k], k); });
     for (const k of keys) DOCS.set(k, p.docs[k]);
     await tx("cambios", "readwrite", s => s.clear());
-    await meta("uid", p.uid || "local"); await meta("libros", p.libros || {}); await meta("paquete", {creado:p.creado, cargado:Date.now(), docs:keys.length, archivos:ids.length});
+    await meta("uid", p.uid || "local"); await meta("libros", p.libros || {}); await meta("sync", 0); await meta("paquete", {creado:p.creado, cargado:Date.now(), docs:keys.length, archivos:ids.length});
   } finally { importing = false; }
   try{ localStorage.removeItem("cs_cache"); localStorage.removeItem("cs_cola"); }catch(_){}
   return true;
@@ -81,8 +79,72 @@ async function exportarCambios(){
   const uid = (await meta("uid")) || "local";
   return {app:"lampara-cambios", v:1, uid, creado:Date.now(), cambios:cambios.filter(c => c.op !== "asset"), assets:assetsOut};
 }
+async function respaldar(){
+  await init();
+  const docs = {}; for (const [k,v] of DOCS) docs[k] = v;
+  const assetsOut = {}; const c = await caches.open(BLOBS);
+  for (const req of await c.keys()){ const id = new URL(req.url).pathname.split("/").pop(); const r = await c.match(req); const b = await r.blob(); assetsOut[id] = {tipo: b.type || "application/octet-stream", b64: await blobToB64(b)}; }
+  return {app:"lampara", v:1, tipo:"respaldo", uid: (await meta("uid")) || "local", creado: Date.now(), docs, assets: assetsOut, libros: (await meta("libros")) || {}};
+}
+/* ---------- Lecciones automáticas (Escuela Sabática, edición para adultos) ---------- */
+const API = "https://sabbath-school.adventech.io/api/v2/es/quarterlies/";
+const DIAS_ES = ["Domingo","Lunes","Martes","Miércoles","Jueves","Viernes","Sábado"], MESES_ES = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
+const dmy = s => { const [d,m,y] = String(s).split("/").map(Number); return new Date(y, m-1, d); };
+const isoOf = dt => dt.getFullYear() + "-" + String(dt.getMonth()+1).padStart(2,"0") + "-" + String(dt.getDate()).padStart(2,"0");
+function convDay(html){
+  const root = new DOMParser().parseFromString("<div>" + html + "</div>", "text/html").body.firstChild;
+  const bloques = [], egw = []; let inEgw = false, nextLee = false;
+  const txt = el => el.textContent.replace(/\s+/g, " ").trim();
+  for (const el of root.children){
+    const tag = el.tagName.toLowerCase();
+    if (tag === "hr") continue;
+    if (/^h[1-6]$/.test(tag)){ const t = txt(el); if (/comentarios|elena g/i.test(el.id + " " + t)){ inEgw = true; continue; } if (/lee-para|lee para/i.test(el.id + " " + t)){ nextLee = true; continue; } if (!inEgw && t) bloques.push({t:"h", x:t}); continue; }
+    if (tag === "blockquote"){ const t = txt(el); if (!t) continue; if (/^Para memorizar/i.test(t)) bloques.push({t:"mem", x:t.replace(/^Para memorizar\s*/i, "")}); else if (inEgw) egw.push(t); else bloques.push({t:"p", x:t}); continue; }
+    if (tag === "ul" || tag === "ol"){ [...el.children].forEach((li, i) => { const t = (tag === "ol" ? (i+1) + ". " : "") + txt(li); if (inEgw) egw.push(t); else bloques.push({t:"p", x:t}); }); continue; }
+    const t = txt(el); if (!t) continue;
+    if (inEgw){ egw.push(t); continue; }
+    if (nextLee){ bloques.push({t:"lee", x:t}); nextLee = false; continue; }
+    const code = el.querySelector("code"); if (code && txt(code).length >= t.length * 0.6){ bloques.push({t:"q", x:t}); continue; }
+    if (el.children.length === 1 && el.firstElementChild.tagName === "EM" && txt(el.firstElementChild) === t){ bloques.push({t:"nota", x:t}); continue; }
+    bloques.push({t:"p", x:t});
+  }
+  return {bloques, egw};
+}
+let syncing = false;
+async function getJSON(u){ const r = await fetch(u, {cache:"no-cache"}); if (!r.ok) throw new Error("http " + r.status); return r.json(); }
+async function syncLecciones(onProg, force){
+  await init(); if (syncing || !navigator.onLine) return; syncing = true;
+  try{
+    const last = (await meta("sync")) || 0; if (!force && Date.now() - last < 6*3600e3) return;
+    const today = new Date(); today.setHours(0,0,0,0);
+    const qs = (await getJSON(API + "index.json")).filter(q => /^\d{4}-\d{2}$/.test(q.id));
+    const want = qs.filter(q => { const a = dmy(q.start_date), b = dmy(q.end_date); return (a <= today && today <= b) || (a > today && (a - today) < 15*864e5); });
+    for (const q of want){
+      const qi = await getJSON(API + q.id + "/index.json");
+      const [yy, qq] = q.id.split("-");
+      const lessons = qi.lessons.slice().sort((x, y) => { const cx = dmy(x.start_date) <= today && today <= dmy(x.end_date), cy = dmy(y.start_date) <= today && today <= dmy(y.end_date); return (cy - cx) || (+x.id - +y.id); });
+      let n = 0;
+      for (const L of lessons){
+        n++; const id = yy + "-T" + (+qq) + "-L" + L.id;
+        const hasta = isoOf(dmy(L.end_date)), desde = isoOf(dmy(L.start_date));
+        if (DOCS.has("lecciones/" + id)){ const cur = DOCS.get("lecciones/" + id); if (!cur.desde){ importing = true; try{ await put("lecciones/" + id, {...cur, desde, hasta}, "update"); } finally { importing = false; } } continue; }
+        if (onProg) onProg("Descargando lección " + (+L.id) + " (" + n + " de " + lessons.length + ")…");
+        const li = await getJSON(API + q.id + "/lessons/" + L.id + "/index.json");
+        const dias = [];
+        for (let i = 0; i < li.days.length; i++){
+          const D = li.days[i]; const rd = await getJSON(API + q.id + "/lessons/" + L.id + "/days/" + D.id + "/read/index.json");
+          const dt = dmy(D.date); const c = convDay(rd.content || "");
+          dias.push({fecha: DIAS_ES[dt.getDay()] + " " + dt.getDate() + " de " + MESES_ES[dt.getMonth()], titulo: i === 0 ? L.title : (rd.title || D.title), bloques: c.bloques, egw: c.egw});
+        }
+        importing = true; try{ await put("lecciones/" + id, {numero: String(+L.id), titulo: L.title, orden: +L.id, trimestre: q.title, fuente: "sabbath-school.adventech.io", desde, hasta, dias}, "set"); } finally { importing = false; }
+      }
+    }
+    await meta("sync", Date.now()); if (onProg) onProg("");
+  } catch(err){ if (onProg) onProg(""); }
+  finally { syncing = false; }
+}
 async function limpiarCambios(){ await init(); await tx("cambios", "readwrite", s => s.clear()); }
-window.LamparaLocal = { libro: async (u) => { await init(); const L = (await meta("libros")) || {}; return L[u] || null; }, cargarPaquete, exportarCambios, limpiarCambios, info: async () => { await init(); return {paquete: await meta("paquete"), pendientes: (await all("cambios")).length}; } };
+window.LamparaLocal = { respaldar, syncLecciones, libro: async (u) => { await init(); const L = (await meta("libros")) || {}; return L[u] || null; }, cargarPaquete, exportarCambios, limpiarCambios, info: async () => { await init(); return {paquete: await meta("paquete"), sync: await meta("sync"), lecciones: [...DOCS.keys()].filter(k => k.startsWith("lecciones/")).length}; } };
 })();
 </script></head><body>
 <title>Lámpara</title>
@@ -552,10 +614,10 @@ function renderPanel(){
     P.innerHTML = h;
   } else {
     let h = "";
-    if (!S.sample) h += `<p class="hint">Aquí tu pregunta se abre en la app de Claude, con la lección como contexto. Necesitas Internet.</p>`;
+    if (!S.sample) h += `<p class="hint">${navigator.onLine ? "Tu pregunta se abre en la app de Claude, con la lección como contexto." : "Sin señal: para preguntar a Claude necesitas Internet. Mientras, puedes subrayar y escribir en Mis notas."}</p>`;
     if (S.askQuote) h += `<div class="card"><div class="meta">Frase seleccionada</div><div class="q">«${esc(S.askQuote)}»</div><div class="row"><button class="btn ghost" type="button" data-act="dropQuote">Quitar frase</button></div></div>`;
     h += `<label class="f">Tu pregunta<textarea id="askText" placeholder="${S.askQuote ? "Escribe tu pregunta sobre esta frase, o toca Preguntar para que te la explique" : "Ej.: ¿Qué significa «a la ley y al testimonio» en Isaías 8:20?"}">${esc(S.askDraft||"")}</textarea></label>
-      <div class="row"><button class="btn pri" type="button" data-act="ask" ${S.asking?"disabled":""}>${S.asking?"Pensando…":S.sample?"Preguntar":"Preguntar en Claude ↗"}</button><button class="btn ghost" type="button" data-act="askComment" ${S.asking?"disabled":""}>Comentario para la clase</button></div>
+      <div class="row"><button class="btn pri" type="button" data-act="ask" ${S.asking||(!S.sample&&!navigator.onLine)?"disabled":""}>${S.asking?"Pensando…":S.sample?"Preguntar":navigator.onLine?"Preguntar en Claude ↗":"Sin señal"}</button><button class="btn ghost" type="button" data-act="askComment" ${S.asking||(!S.sample&&!navigator.onLine)?"disabled":""}>Comentario para la clase</button></div>
       <p class="hint">Claude responde con la lección de hoy como contexto, usando la Biblia como fuente principal y separando lo que dice la lección, la Biblia y Elena G. de White.</p>`;
     if (S.answer){
       h += `<div class="status">Pregunta: ${esc(S.lastQ||"")}</div><div class="answer" id="answer">${esc(S.answer)}</div>`;
@@ -666,6 +728,8 @@ async function recibirCambios(f){
   toast(n ? "Listo: se recibieron " + n + " cambios del celular" : "No había cambios nuevos");
 }
 document.addEventListener("change", async e => { if (e.target.id !== "cambiosIn") return; const f = e.target.files && e.target.files[0]; e.target.value = ""; closeDrawer(); if (f) await recibirCambios(f); });
+window.addEventListener("online", () => { if (!S.sample && S.tab==="claude") renderPanel(); });
+window.addEventListener("offline", () => { if (!S.sample && S.tab==="claude") renderPanel(); });
 function updateNet(){
   const n = cola().length; if (n) S.hadQueue = true;
   const off = false; const el = $("#netbar");
@@ -694,12 +758,13 @@ function mergePending(arr, col){
 /* ---------- Datos ---------- */
 function toast(t){ const el = document.createElement("div"); el.className="toast"; el.textContent=t; document.body.appendChild(el); setTimeout(()=>el.remove(), 2200); }
 function dbErr(e){ const c = e && e.code; toast(c==="quota_exceeded" ? "Se llenó el espacio del cuaderno. Borra recursos antiguos." : c==="not_granted" ? "Abre la página en claude.ai para guardar." : "No se pudo guardar. Inténtalo de nuevo."); }
+function curLessonId(){ const t = new Date(); const iso = t.getFullYear() + "-" + String(t.getMonth()+1).padStart(2,"0") + "-" + String(t.getDate()).padStart(2,"0"); const l = S.lessons.find(x => x.desde && x.hasta && x.desde <= iso && iso <= x.hasta); return l ? l.id : null; }
 function selectLesson(id, keepDay){
   const l = S.lessons.find(x => x.id===id) || S.lessons[0]; if (!l) { S.lec=null; renderAll(); return; }
-  const changed = !S.lec || S.lec.id !== l.id; S.lec = l;
+  const first = !S.lec; const changed = !S.lec || S.lec.id !== l.id; S.lec = l;
   if (changed){
-    store.set("cs_lec", l.id);
-    if (!keepDay){ const sd = +store.get("cs_dia_"+l.id); S.dia = Number.isInteger(sd) && sd < l.dias.length ? sd : todayIndex(l); }
+    store.set("cs_lec", l.id); store.set("cs_lec_t", String(Date.now()));
+    if (!keepDay || first){ const sd = +store.get("cs_dia_"+l.id); S.dia = (first && l.id === curLessonId()) ? todayIndex(l) : Number.isInteger(sd) && sd >= 0 && sd < l.dias.length ? sd : todayIndex(l); }
     S.editMark=null; S.bibleRef=null; S.answer="";
     subscribeLesson();
   }
@@ -755,7 +820,7 @@ async function boot(){
     if (!fresh.length && snap.metadata.fromCache && S.lessons.length) return;
     S.lessons = [...fresh, ...S.libros]; saveCache();
     if (!snap.metadata.fromCache || S.lessons.length){
-      const want = S.lec ? S.lec.id : store.get("cs_lec");
+      const want = S.lec ? S.lec.id : (((Date.now() - (+store.get("cs_lec_t")||0)) > 12*3600e3 && curLessonId()) || store.get("cs_lec"));
       if (S.lessons.length) selectLesson(S.lessons.some(l=>l.id===want) ? want : S.lessons[0].id, true);
       else { S.lec=null; renderAll(); }
       if (S.lec){ const fresh = S.lessons.find(l=>l.id===S.lec.id); if (fresh){ S.lec = fresh; renderAll(); } }
@@ -1060,8 +1125,8 @@ function renderView(){
     } else h += `<p class="hint" style="margin-top:10px">Escribe al menos 3 letras.</p>`;
   } else if (v==="diccionario"){
     h += `<h2 class="vtitle">Diccionario</h2><p class="hint" style="margin-bottom:10px">Escribe una palabra o expresión de la lección o de la Biblia, o selecciónala en el texto y toca «Definir».</p>
-      <div class="row"><input type="text" id="dIn" placeholder="Ej.: expiación, remanente, profecía condicional" value="${esc(S.dPal||"")}" style="flex:1;min-width:0"><button class="btn pri" type="button" data-act="defineGo" ${S.dBusy||!S.sample?"disabled":""}>${S.dBusy?"Buscando…":"Definir"}</button></div>`;
-    if (!S.sample) h += `<p class="hint">El diccionario funciona al abrir la página en claude.ai.</p>`;
+      <div class="row"><input type="text" id="dIn" placeholder="Ej.: expiación, remanente, profecía condicional" value="${esc(S.dPal||"")}" style="flex:1;min-width:0"><button class="btn pri" type="button" data-act="defineGo" ${S.dBusy||(!S.sample&&!navigator.onLine)?"disabled":""}>${S.dBusy?"Buscando…":S.sample?"Definir":navigator.onLine?"Definir en Claude ↗":"Sin señal"}</button></div>`;
+    if (!S.sample) h += `<p class="hint">${navigator.onLine ? "La definición se abre en la app de Claude." : "Sin señal: el diccionario necesita Internet."}</p>`;
     if (S.dRes) h += `<div class="answer" id="dRes" style="margin-top:12px">${esc(S.dRes)}</div>${S.dBusy?"":`<div class="row" style="margin-top:8px"><button class="btn" type="button" data-act="dSave">Guardar en Recursos</button></div>`}`;
     if ((S.dHist||[]).length) h += `<div class="sec" style="margin:16px 0 8px">Buscadas recientemente</div><div class="chips">${S.dHist.map(w=>`<button class="chip" type="button" data-dword="${esc(w)}">${esc(w)}</button>`).join("")}</div>`;
   } else if (v==="papelera"){
@@ -1108,7 +1173,9 @@ No inventes citas ni números de página. Si no puedes verificar algo, dilo.`;
 /* ---------- Diccionario ---------- */
 try{ S.dHist = JSON.parse(store.get("cs_dhist")||"[]"); }catch(_){ S.dHist = []; }
 async function defineWord(){
-  const w = (S.dPal||"").trim(); if (!w || !S.sample || S.dBusy){ if (S.view==="diccionario") renderView(); return; }
+  const w = (S.dPal||"").trim();
+  if (w && !S.sample){ if (!navigator.onLine){ toast("Para el diccionario necesitas Internet."); return; } const a = document.createElement("a"); a.href = "https://claude.ai/new?q=" + encodeURIComponent("Eres un diccionario bíblico para el estudio de la Escuela Sabática adventista. Responde en español sencillo, máximo 120 palabras. Define «" + w + "»: 1) qué significa en palabras sencillas; 2) su sentido en la Biblia con 1 o 2 referencias; 3) cómo se entiende desde la fe adventista del séptimo día. No inventes citas."); a.target = "_blank"; a.rel = "noopener"; document.body.appendChild(a); a.click(); a.remove(); return; }
+  if (!w || !S.sample || S.dBusy){ if (S.view==="diccionario") renderView(); return; }
   S.dBusy = true; S.dRes = ""; S.dWord = w; renderView();
   const d = currentDay(); const ctx = d ? blocksOf(d).map(b=>b.x).join("\n").slice(0,6000) : "";
   const prompt = `Eres un diccionario bíblico para el estudio de la Escuela Sabática adventista. Responde en español sencillo, máximo 120 palabras, texto plano sin markdown.
@@ -1394,58 +1461,55 @@ boot();
 })();
 </script>
 
-<script>/* Lámpara sin Internet: paquete y envío de cambios */
+<script>/* Lámpara (una sola app): respaldo, traer datos y lecciones automáticas */
 (() => {
 const $ = s => document.querySelector(s);
 function el(h){ const d = document.createElement("div"); d.innerHTML = h.trim(); return d.firstChild; }
-function msg(t){ const e = document.createElement("div"); e.className = "toast"; e.textContent = t; document.body.appendChild(e); setTimeout(() => e.remove(), 2600); }
+function msg(t){ const e = document.createElement("div"); e.className = "toast"; e.textContent = t; document.body.appendChild(e); setTimeout(() => e.remove(), 2800); }
 const css = document.createElement("style");
-css.textContent = `.offwel{position:fixed;inset:0;z-index:200;background:var(--bg,#F3F5F8);display:flex;align-items:center;justify-content:center;padding:24px}
-.offwel .box{max-width:440px;font-family:var(--ui,system-ui);line-height:1.5}
-.offwel h1{font-family:var(--read,serif);font-size:26px;margin:0 0 10px}
-.offwel ol{padding-left:20px}.offwel li{margin:6px 0}
-.offbtn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:48px;padding:0 18px;border-radius:12px;background:var(--accent,#23508E);color:#fff;font-weight:700;font-size:16px;cursor:pointer;border:0}
-#dOffPack,#dCambios{display:none!important}
-.offinfo{font-size:13px;color:var(--muted,#666);padding:6px 16px 10px}`;
+css.textContent = `#dOffPack,#dCambios{display:none!important}
+.offinfo{font-size:13px;color:var(--muted,#666);padding:6px 16px 10px;line-height:1.4}
+.syncbar{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(84px + env(safe-area-inset-bottom,0px));z-index:120;background:var(--surface,#fff);color:var(--ink,#111);border:1px solid var(--line,#ddd);border-radius:999px;padding:8px 14px;font:13px/1.3 var(--ui,system-ui);box-shadow:0 4px 14px rgba(0,0,0,.15);max-width:90vw}`;
 document.head.appendChild(css);
 const fileIn = el(`<input type="file" id="pkgIn" accept=".json,application/json" hidden>`); document.body.appendChild(fileIn);
-async function onFile(f){
-  if (!f) return; const st = $("#offStatus"); const say = t => { if (st) st.textContent = t; else msg(t); };
-  say("Cargando el paquete…");
-  try{ const ok = await LamparaLocal.cargarPaquete(f, say); if (ok){ say("¡Listo! Abriendo…"); setTimeout(() => location.reload(), 400); } else say(""); }
-  catch(err){ say((err && err.message) || "No se pudo cargar el paquete."); }
-  fileIn.value = "";
-}
-fileIn.addEventListener("change", () => onFile(fileIn.files && fileIn.files[0]));
-async function enviar(){
-  const p = await LamparaLocal.exportarCambios();
-  if (!p){ msg("No tienes cambios nuevos por enviar."); return; }
-  const blob = new Blob([JSON.stringify(p)], {type:"application/json"});
-  const name = "lampara-cambios-" + new Date().toISOString().slice(0,10) + ".json";
-  const f = new File([blob], name, {type:"application/json"});
-  if (navigator.canShare && navigator.canShare({files:[f]})){ try{ await navigator.share({files:[f], title:"Cambios de Lámpara"}); }catch(_){ } }
-  else { const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000); }
-  if (confirm("¿Ya guardaste el archivo de cambios? Toca Aceptar para marcarlos como enviados (ábrelo después en Lámpara con Internet: Menú → Recibir cambios del celular).")){ await LamparaLocal.limpiarCambios(); msg("Cambios marcados como enviados"); render(); }
+let bar = null;
+function prog(t){ if (!t){ if (bar){ bar.remove(); bar = null; } render(); return; } if (!bar){ bar = el(`<div class="syncbar" role="status"></div>`); document.body.appendChild(bar); } bar.textContent = t; }
+fileIn.addEventListener("change", async () => {
+  const f = fileIn.files && fileIn.files[0]; fileIn.value = ""; if (!f) return;
+  prog("Cargando tus datos…");
+  try{ const ok = await LamparaLocal.cargarPaquete(f, prog); if (ok){ prog("¡Listo! Abriendo…"); setTimeout(() => location.reload(), 400); } else prog(""); }
+  catch(err){ prog(""); msg((err && err.message) || "No se pudo leer el archivo."); }
+});
+async function respaldar(){
+  prog("Preparando respaldo…");
+  try{
+    const p = await LamparaLocal.respaldar(); prog("");
+    const name = "lampara-respaldo-" + new Date().toISOString().slice(0,10) + ".json";
+    const blob = new Blob([JSON.stringify(p)], {type:"application/json"}); const f = new File([blob], name, {type:"application/json"});
+    if (navigator.canShare && navigator.canShare({files:[f]})){ try{ await navigator.share({files:[f], title:"Respaldo de Lámpara"}); return; }catch(e){ if (e && e.name === "AbortError") return; } }
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+    msg("Respaldo guardado en Descargas");
+  }catch(_){ prog(""); msg("No se pudo hacer el respaldo."); }
 }
 async function render(){
   const info = await LamparaLocal.info();
   const d = $("#drawer"); if (!d) return;
   let box = $("#offbox");
   if (!box){ box = el(`<div id="offbox"><div class="dsep"></div>
-    <label class="ditem" for="pkgIn"><span aria-hidden="true">📦</span> Cargar paquete nuevo</label>
-    <button class="ditem" type="button" id="offSend"><span aria-hidden="true">📤</span> Enviar mis cambios a Lámpara</button>
-    <div class="offinfo" id="offInfo"></div></div>`); d.appendChild(box); $("#offSend").addEventListener("click", enviar); }
-  const p = info.paquete;
-  $("#offInfo").textContent = p ? "Paquete del " + new Date(p.creado).toLocaleDateString("es-MX", {day:"numeric", month:"long"}) + " · " + p.archivos + " archivos · " + (info.pendientes ? info.pendientes + " cambios sin enviar" : "sin cambios pendientes") : "";
-  if (!p && !$(".offwel")){
-    document.body.appendChild(el(`<div class="offwel"><div class="box"><h1>Lámpara sin Internet</h1>
-      <p>Para usarla en la sierra, primero cárgale tu paquete:</p>
-      <ol><li>Con Internet, abre Lámpara en claude.ai.</li><li>Menú ☰ → <b>Preparar Lámpara sin Internet</b>. Se descarga un archivo.</li><li>Regresa aquí y toca el botón.</li></ol>
-      <p><label class="offbtn" for="pkgIn">📦 Cargar paquete</label></p><p id="offStatus" style="color:var(--muted,#666)"></p></div></div>`));
+    <button class="ditem" type="button" id="offSync"><span aria-hidden="true">🔄</span> Buscar lecciones nuevas</button>
+    <button class="ditem" type="button" id="offBackup"><span aria-hidden="true">💾</span> Respaldar mis datos</button>
+    <label class="ditem" for="pkgIn"><span aria-hidden="true">📥</span> Traer mis datos (respaldo)</label>
+    <div class="offinfo" id="offInfo"></div></div>`); d.appendChild(box);
+    $("#offBackup").addEventListener("click", respaldar);
+    $("#offSync").addEventListener("click", () => { if (!navigator.onLine){ msg("Sin señal. Las lecciones se descargan cuando haya Internet."); return; } LamparaLocal.syncLecciones(prog, true); });
   }
+  const hora = info.sync ? new Date(info.sync).toLocaleString("es-MX", {day:"numeric", month:"short", hour:"numeric", minute:"2-digit"}) : null;
+  $("#offInfo").textContent = (navigator.onLine ? "Con Internet" : "Sin señal: puedes leer, subrayar y anotar") + " · " + info.lecciones + " lecciones guardadas" + (hora ? " · revisado " + hora : "");
 }
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-window.addEventListener("load", () => setTimeout(render, 300));
+window.addEventListener("load", () => setTimeout(() => { render(); LamparaLocal.syncLecciones(prog); }, 400));
+window.addEventListener("online", () => { render(); LamparaLocal.syncLecciones(prog); });
+window.addEventListener("offline", render);
 })();
 </script></body></html>
