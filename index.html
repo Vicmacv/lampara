@@ -557,6 +557,7 @@ function renderLessonSelect(){
   $("#hdrSub").textContent = !S.lec ? "" : isLib(S.lec) ? (S.lec.autor || "Libro") + (currentDay() ? " · " + (currentDay().fecha||"") : "") : "Lección " + (S.lec.numero||"") + (currentDay() ? " · " + (currentDay().fecha||"") : "");
 }
 function est(id){ return S.estado[id || (S.lec && S.lec.id)] || {leidos:[], favDias:[], fav:false}; }
+function mergeLessons(dbl){ S.dbLes = dbl; S.lessons = [...dbl, ...S.libros.filter(b => !dbl.some(l => l.id === b.id))]; }
 async function setEst(id, patch){
   if (!S.db) { toast("Abre la página en claude.ai para guardar."); return; }
   const cur = est(id); const next = {...cur, leidos:cur.leidos||[], favDias:cur.favDias||[], fav:!!cur.fav, ...patch, t:Date.now()};
@@ -809,9 +810,9 @@ async function boot(){
   const LIBROS = ["libros/semana-gratitud-2026.json", "libros/dar-como-dios-manda.json"];
   Promise.all(LIBROS.map(u => window.LamparaLocal.libro(u).catch(() => null))).then(arr => {
     const js = arr.filter(j => j && Array.isArray(j.dias) && j.dias.length); if (!js.length) return;
-    S.libros = js; S.lessons = [...S.lessons.filter(l => !isLib(l)), ...js]; saveCache();
+    S.libros = js; mergeLessons(S.dbLes || S.lessons.filter(l => !js.some(b => b.id === l.id))); saveCache();
     if (!S.lec){ const want = store.get("cs_lec"); selectLesson(S.lessons.some(l => l.id===want) ? want : S.lessons[0].id); }
-    else { const f = js.find(j => j.id === S.lec.id); if (f) S.lec = f; renderAll(); }
+    else { const f = S.lessons.find(j => j.id === S.lec.id); if (f) S.lec = f; renderAll(); }
   }).catch(()=>{});
   const db = await claude.use("db").catch(()=>null);
   if (!db){ clearTimeout(timer); S.loadErr = true; renderReader(); return; }
@@ -830,7 +831,7 @@ async function boot(){
     clearTimeout(timer);
     const fresh = snap.docs.map(d => ({id:d.id, ...d.data()})).filter(l => Array.isArray(l.dias) && l.dias.length).sort((a,b) => (b.orden||0)-(a.orden||0) || String(b.id).localeCompare(String(a.id)));
     if (!fresh.length && snap.metadata.fromCache && S.lessons.length) return;
-    S.lessons = [...fresh, ...S.libros]; saveCache();
+    mergeLessons(fresh); saveCache();
     if (!snap.metadata.fromCache || S.lessons.length){
       const want = S.lec ? S.lec.id : (((Date.now() - (+store.get("cs_lec_t")||0)) > 12*3600e3 && curLessonId()) || store.get("cs_lec"));
       if (S.lessons.length) selectLesson(S.lessons.some(l=>l.id===want) ? want : S.lessons[0].id, true);
