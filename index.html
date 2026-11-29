@@ -77,8 +77,8 @@ async function agregarLibro(file){
   if (!p || !(p.app === "lampara-libro" || p.app === "lampara") || !p.docs) throw new Error("Ese archivo no es un libro de Lámpara.");
   const keys = Object.keys(p.docs).filter(k => /^lecciones\//.test(k) || p.app === "lampara-libro");
   for (const id of Object.keys(p.assets || {})){ const a = p.assets[id]; await blobPut(id, b64ToBlob(a.b64, a.tipo), a.tipo); }
-  for (const k of keys) await put(k, p.docs[k], "set");
-  return keys.filter(k => /^lecciones\//.test(k)).map(k => (p.docs[k] && p.docs[k].titulo) || k);
+  for (const k of keys) await put(k, p.docs[k] === null ? undefined : p.docs[k], "set");
+  return keys.filter(k => /^lecciones\//.test(k) && p.docs[k]).map(k => (p.docs[k] && p.docs[k].titulo) || k);
 }
 async function exportarCambios(){
   await init();
@@ -559,7 +559,7 @@ function renderLessonSelect(){
 function est(id){ return S.estado[id || (S.lec && S.lec.id)] || {leidos:[], favDias:[], fav:false}; }
 async function setEst(id, patch){
   if (!S.db) { toast("Abre la página en claude.ai para guardar."); return; }
-  const cur = est(id); const next = {leidos:cur.leidos||[], favDias:cur.favDias||[], fav:!!cur.fav, ...patch, t:Date.now()};
+  const cur = est(id); const next = {...cur, leidos:cur.leidos||[], favDias:cur.favDias||[], fav:!!cur.fav, ...patch, t:Date.now()};
   S.estado[id] = next; renderAll();
   try{ await W.set("estado/" + id, next); }catch(err){ dbErr(err); }
 }
@@ -738,6 +738,7 @@ async function recibirCambios(f){
   }
   toast(n ? "Listo: se recibieron " + n + " cambios del celular" : "No había cambios nuevos");
 }
+document.addEventListener("change", e => { if (e.target.id !== "oclChk") return; try{ localStorage.setItem("cs_ocl", e.target.checked ? "1" : "0"); }catch(_){} renderAll(); });
 document.addEventListener("change", async e => { if (e.target.id !== "cambiosIn") return; const f = e.target.files && e.target.files[0]; e.target.value = ""; closeDrawer(); if (f) await recibirCambios(f); });
 window.addEventListener("online", () => { if (!S.sample && S.tab==="claude") renderPanel(); });
 window.addEventListener("offline", () => { if (!S.sample && S.tab==="claude") renderPanel(); });
@@ -907,6 +908,8 @@ document.addEventListener("click", async e => {
   const ol = t.closest("[data-openlec]"); if (ol){ openLesson(ol.dataset.openlec, ol.dataset.dia!=null && ol.dataset.dia!=="" ? +ol.dataset.dia : null, ol.dataset.mark||null, ol.dataset.blk||null); return; }
   const fl2 = t.closest("[data-favlec]"); if (fl2){ const id = fl2.dataset.favlec; await setEst(id, {fav: !est(id).fav}); return; }
   const nf = t.closest("[data-nfiltro]"); if (nf){ S.nfiltro = nf.dataset.nfiltro || null; renderView(); return; }
+  const hl = t.closest("[data-hidelec]"); if (hl){ if (!hl.dataset.confirm){ hl.dataset.confirm="1"; hl.textContent="¿Quitar? Toca otra vez"; return; } await setEst(hl.dataset.hidelec, {oculto:Date.now()}); toast("Quitado · está en la Papelera"); return; }
+  const uh = t.closest("[data-unhidelec]"); if (uh){ await setEst(uh.dataset.unhidelec, {oculto:0}); toast("Restaurado"); return; }
   const rst = t.closest("[data-restore]"); if (rst){ const [col,id] = rst.dataset.restore.split("/"); try{ await W.update(col+"/"+id, {borrado:0}); toast("Restaurado"); }catch(err){ dbErr(err); } return; }
   const pd = t.closest("[data-purge]"); if (pd){ if (!pd.dataset.confirm){ pd.dataset.confirm="1"; pd.textContent="¿Seguro? No se puede deshacer"; return; } const [col,id] = pd.dataset.purge.split("/"); const rr = col==="recursos" ? S.allRecursos.find(x=>x.id===id) : null; if (rr && rr.asset && S.assets){ try{ await S.assets.delete(rr.asset); }catch(_){} } try{ await W.del(col+"/"+id); toast("Borrado para siempre"); }catch(err){ dbErr(err); } return; }
   const dw = t.closest("[data-dword]"); if (dw){ S.dPal = dw.dataset.dword; defineWord(); return; }
@@ -1063,7 +1066,7 @@ function lessonCard(l){
   return `<div class="lcard"><div class="cover"><span>${lib?libKind(l):"Lección"}</span><b>${lib?"📖":esc(l.numero||"?")}</b></div><div class="lbody"><h3>${esc(l.titulo||"")}</h3>
     <div class="hint">${esc(lib ? (l.autor||"") : ((l.dias[0]&&l.dias[0].fecha)||""))}${cur?" · leyendo ahora":""}</div>
     <div class="prog" aria-label="${n} de ${tot} leídos"><i style="width:${pct}%"></i></div><div class="status">${n} de ${tot} ${lib?"partes leídas":"días leídos"}</div>
-    <div class="row"><button class="btn pri" type="button" data-openlec="${esc(l.id)}">Abrir</button><button class="star" type="button" data-favlec="${esc(l.id)}" aria-pressed="${!!e.fav}" aria-label="Favorito">${e.fav?"★":"☆"}</button></div></div></div>`;
+    <div class="row"><button class="btn pri" type="button" data-openlec="${esc(l.id)}">Abrir</button><button class="star" type="button" data-favlec="${esc(l.id)}" aria-pressed="${!!e.fav}" aria-label="Favorito">${e.fav?"★":"☆"}</button>${S.canEdit === false ? "" : `<button class="btn ghost" type="button" data-hidelec="${esc(l.id)}" style="margin-left:auto">Quitar</button>`}</div></div></div>`;
 }
 function hilite(text, q){ if (!q) return esc(text); const i = text.toLowerCase().indexOf(q.toLowerCase()); if (i<0) return esc(text); return esc(text.slice(0,i)) + "<em>" + esc(text.slice(i,i+q.length)) + "</em>" + esc(text.slice(i+q.length)); }
 function snippet(text, q){ const i = text.toLowerCase().indexOf(q.toLowerCase()); const a = Math.max(0, i-60), b = Math.min(text.length, i+q.length+90); return (a>0?"…":"") + text.slice(a,b) + (b<text.length?"…":""); }
@@ -1096,7 +1099,13 @@ function renderView(){
   }
   if (v==="lecciones"){
     h += `<div class="row" style="justify-content:space-between;margin-bottom:12px"><h2 class="vtitle" style="margin:0">Mis lecciones</h2>${S.canEdit === false ? "" : `<button class="btn pri" type="button" data-act="import">+ Agregar lección</button>`}</div>`;
-    h += S.lessons.length ? `<div class="list">${S.lessons.map(lessonCard).join("")}</div>` : `<p class="hint">Todavía no hay lecciones. Toca «+ Agregar lección» o pídele a Claude que la cargue.</p>`;
+    let ocl = false; try{ ocl = localStorage.getItem("cs_ocl") === "1"; }catch(_){}
+    const done = l => (est(l.id).leidos||[]).length >= l.dias.length;
+    const vis = S.lessons.filter(l => !est(l.id).oculto && !(ocl && done(l)));
+    const nOc = S.lessons.filter(l => est(l.id).oculto).length, nDone = S.lessons.filter(l => !est(l.id).oculto && done(l)).length;
+    h += `<label class="row" style="gap:10px;margin:0 0 12px;cursor:pointer"><input type="checkbox" id="oclChk" ${ocl?"checked":""} style="width:20px;height:20px"> <span>Ocultar los ya leídos${nDone?` (${nDone})`:""}</span></label>`;
+    h += vis.length ? `<div class="list">${vis.map(lessonCard).join("")}</div>` : S.lessons.length ? `<p class="hint">No hay nada que mostrar. Desmarca «Ocultar los ya leídos» o revisa la Papelera.</p>` : `<p class="hint">Todavía no hay lecciones. Toca «+ Agregar lección» o pídele a Claude que la cargue.</p>`;
+    if (nOc) h += `<p class="status" style="margin-top:12px">${nOc} quitada${nOc>1?"s":""} · puedes recuperarla${nOc>1?"s":""} en la Papelera</p>`;
   } else if (v==="favoritos"){
     h += `<h2 class="vtitle">Favoritos</h2>`;
     const favL = S.lessons.filter(l => est(l.id).fav);
@@ -1141,9 +1150,10 @@ function renderView(){
     if (S.dRes) h += `<div class="answer" id="dRes" style="margin-top:12px">${esc(S.dRes)}</div>${S.dBusy?"":`<div class="row" style="margin-top:8px"><button class="btn" type="button" data-act="dSave">Guardar en Recursos</button></div>`}`;
     if ((S.dHist||[]).length) h += `<div class="sec" style="margin:16px 0 8px">Buscadas recientemente</div><div class="chips">${S.dHist.map(w=>`<button class="chip" type="button" data-dword="${esc(w)}">${esc(w)}</button>`).join("")}</div>`;
   } else if (v==="papelera"){
-    const ms = S.allMarcas.filter(m=>m.borrado), rs = S.allRecursos.filter(r=>r.borrado);
+    const ms = S.allMarcas.filter(m=>m.borrado), rs = S.allRecursos.filter(r=>r.borrado), ls = S.lessons.filter(l => est(l.id).oculto);
     h += `<div class="row" style="justify-content:space-between;margin-bottom:12px"><h2 class="vtitle" style="margin:0">Papelera</h2>${ms.length+rs.length?`<button class="btn ghost dangerbtn" type="button" data-act="emptyTrash">Vaciar papelera</button>`:""}</div>`;
-    if (!ms.length && !rs.length) h += `<p class="hint">La papelera está vacía. Lo que quites aparecerá aquí para que puedas recuperarlo.</p>`;
+    if (ls.length) h += `<div class="sec" style="margin-bottom:8px">Lecciones y libros quitados</div><div class="list" style="margin-bottom:14px">` + ls.map(l => `<div class="card"><div class="meta">${isLib(l)?esc(libKind(l)):"Lección " + esc(l.numero||"")}</div><div style="font-weight:700">${esc(l.titulo||"")}</div><div class="row"><button class="btn" type="button" data-unhidelec="${esc(l.id)}">Restaurar</button></div></div>`).join("") + `</div>`;
+    if (!ms.length && !rs.length && !ls.length) h += `<p class="hint">La papelera está vacía. Lo que quites aparecerá aquí para que puedas recuperarlo.</p>`;
     h += `<div class="list">` + ms.map(m => `<div class="card"><div class="meta"><span class="dot ${esc(m.c)}"></span>Subrayado · ${esc(DIAS[m.dia]||"")}</div><div class="q">«${esc(m.q)}»</div>${m.n?`<div>${esc(m.n)}</div>`:""}<div class="row"><button class="btn" type="button" data-restore="marcas/${esc(m.id)}">Restaurar</button><button class="btn ghost dangerbtn" type="button" data-purge="marcas/${esc(m.id)}">Borrar para siempre</button></div></div>`).join("")
       + rs.map(r => `<div class="card"><div class="meta">Recurso</div><div style="font-weight:700">${esc(r.titulo||"Sin título")}</div><div class="row"><button class="btn" type="button" data-restore="recursos/${esc(r.id)}">Restaurar</button><button class="btn ghost dangerbtn" type="button" data-purge="recursos/${esc(r.id)}">Borrar para siempre</button></div></div>`).join("") + `</div>`;
   } else if (v==="ajustes"){
@@ -1272,7 +1282,7 @@ ${quote ? "FRASE SELECCIONADA DE LA LECCIÓN: «" + quote + "»\n" : ""}PREGUNTA
 /* ---------- Visor de archivos ---------- */
 let fvDoc = null, fvGen = 0;
 let fvDocId = null, fvPagT = null;
-function touchLesson(id){ const cur = est(id); S.estado[id] = {...cur, abierto:Date.now()}; W.set("estado/" + id, {leidos:cur.leidos||[], favDias:cur.favDias||[], fav:!!cur.fav, abierto:Date.now(), t:Date.now()}).catch(()=>{}); }
+function touchLesson(id){ const cur = est(id); S.estado[id] = {...cur, abierto:Date.now()}; W.set("estado/" + id, {...cur, leidos:cur.leidos||[], favDias:cur.favDias||[], fav:!!cur.fav, abierto:Date.now(), t:Date.now()}).catch(()=>{}); }
 function trackPage(){
   if (!fvDocId || !fvDoc) return; const B = $("#fvBody"); const cs = [...B.querySelectorAll(".pghoja")]; if (!cs.length) return;
   let pg = 1; for (let i=0;i<cs.length;i++){ if (cs[i].offsetTop - B.offsetTop <= B.scrollTop + B.clientHeight/3) pg = i+1; }
