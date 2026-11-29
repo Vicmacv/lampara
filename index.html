@@ -70,6 +70,16 @@ async function cargarPaquete(file, onProg){
   try{ localStorage.removeItem("cs_cache"); localStorage.removeItem("cs_cola"); }catch(_){}
   return true;
 }
+/* Agregar un libro (o varios documentos) sin borrar lo que ya hay */
+async function agregarLibro(file){
+  await init();
+  const p = JSON.parse(await file.text());
+  if (!p || !(p.app === "lampara-libro" || p.app === "lampara") || !p.docs) throw new Error("Ese archivo no es un libro de Lámpara.");
+  const keys = Object.keys(p.docs).filter(k => /^lecciones\//.test(k) || p.app === "lampara-libro");
+  for (const id of Object.keys(p.assets || {})){ const a = p.assets[id]; await blobPut(id, b64ToBlob(a.b64, a.tipo), a.tipo); }
+  for (const k of keys) await put(k, p.docs[k], "set");
+  return keys.filter(k => /^lecciones\//.test(k)).map(k => (p.docs[k] && p.docs[k].titulo) || k);
+}
 async function exportarCambios(){
   await init();
   const cambios = (await all("cambios")).map(([k,v]) => v);
@@ -145,7 +155,7 @@ async function syncLecciones(onProg, force){
   finally { syncing = false; }
 }
 async function limpiarCambios(){ await init(); await tx("cambios", "readwrite", s => s.clear()); }
-window.LamparaLocal = { respaldar, syncLecciones, libro: async (u) => { await init(); const L = (await meta("libros")) || {}; return L[u] || null; }, cargarPaquete, exportarCambios, limpiarCambios, info: async () => { await init(); return {paquete: await meta("paquete"), sync: await meta("sync"), lecciones: [...DOCS.keys()].filter(k => k.startsWith("lecciones/")).length}; } };
+window.LamparaLocal = { agregarLibro, respaldar, syncLecciones, libro: async (u) => { await init(); const L = (await meta("libros")) || {}; return L[u] || null; }, cargarPaquete, exportarCambios, limpiarCambios, info: async () => { await init(); return {paquete: await meta("paquete"), sync: await meta("sync"), lecciones: [...DOCS.keys()].filter(k => k.startsWith("lecciones/")).length}; } };
 })();
 </script></head><body>
 <title>Lámpara</title>
@@ -445,8 +455,8 @@ const plain = x => x.normalize("NFD").replace(/\p{M}/gu,"");
 for (const [full, list] of BOOKS) for (const a0 of [...list, ...(EXTRA[full]||[])]) for (const a of new Set([a0, a0.replace(/\.$/,""), plain(a0), plain(a0).replace(/\.$/,"")])) { if (a.length < 2 || ALIAS.has(a)) continue; ALIAS.set(a, full); alts.push(a); }
 alts.sort((a,b) => b.length - a.length);
 const VERS = "\\d{1,3}(?:\\s*[-–]\\s*\\d{1,3})?(?:,\\s*\\d{1,3}(?:\\s*[-–]\\s*\\d{1,3})?)*";
-const RX_BOOK = new RegExp("(?<![\\p{L}\\d])(" + alts.map(a => a.replace(/\./g,"\\.").replace(/ /g,"\\s")).join("|") + ")\\s(\\d{1,3}):(" + VERS + ")", "gu");
-const RX_CONT = new RegExp("^;\\s*(\\d{1,3}):(" + VERS + ")(?![\\p{L}])", "u");
+const RX_BOOK = new RegExp("(?<![\\p{L}\\d])(" + alts.map(a => a.replace(/\./g,"\\.").replace(/ /g,"\\s")).join("|") + ")\\s(\\d{1,3}):\\s?(" + VERS + ")", "gu");
+const RX_CONT = new RegExp("^;\\s*(\\d{1,3}):\\s?(" + VERS + ")(?![\\p{L}])", "u");
 function findRefs(text){
   const out = []; RX_BOOK.lastIndex = 0; let m;
   while ((m = RX_BOOK.exec(text))) {
@@ -1473,6 +1483,13 @@ css.textContent = `#dOffPack,#dCambios{display:none!important}
 .syncbar{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(84px + env(safe-area-inset-bottom,0px));z-index:120;background:var(--surface,#fff);color:var(--ink,#111);border:1px solid var(--line,#ddd);border-radius:999px;padding:8px 14px;font:13px/1.3 var(--ui,system-ui);box-shadow:0 4px 14px rgba(0,0,0,.15);max-width:90vw}`;
 document.head.appendChild(css);
 const fileIn = el(`<input type="file" id="pkgIn" accept=".json,application/json" hidden>`); document.body.appendChild(fileIn);
+const libIn = el(`<input type="file" id="libIn" accept=".json,application/json" hidden>`); document.body.appendChild(libIn);
+libIn.addEventListener("change", async () => {
+  const f = libIn.files && libIn.files[0]; libIn.value = ""; if (!f) return;
+  prog("Agregando libro…");
+  try{ const t = await LamparaLocal.agregarLibro(f); prog("¡Listo! " + (t.length ? "Agregado: " + t.join(" · ") : "")); try{ localStorage.removeItem("cs_cache"); }catch(_){} setTimeout(() => location.reload(), 1200); }
+  catch(err){ prog(""); msg((err && err.message) || "No se pudo leer el archivo."); }
+});
 let bar = null;
 function prog(t){ if (!t){ if (bar){ bar.remove(); bar = null; } render(); return; } if (!bar){ bar = el(`<div class="syncbar" role="status"></div>`); document.body.appendChild(bar); } bar.textContent = t; }
 fileIn.addEventListener("change", async () => {
@@ -1499,6 +1516,7 @@ async function render(){
   if (!box){ box = el(`<div id="offbox"><div class="dsep"></div>
     <button class="ditem" type="button" id="offSync"><span aria-hidden="true">🔄</span> Buscar lecciones nuevas</button>
     <button class="ditem" type="button" id="offBackup"><span aria-hidden="true">💾</span> Respaldar mis datos</button>
+    <label class="ditem" for="libIn"><span aria-hidden="true">📚</span> Agregar libro (sin borrar nada)</label>
     <label class="ditem" for="pkgIn"><span aria-hidden="true">📥</span> Traer mis datos (respaldo)</label>
     <div class="offinfo" id="offInfo"></div></div>`); d.appendChild(box);
     $("#offBackup").addEventListener("click", respaldar);
